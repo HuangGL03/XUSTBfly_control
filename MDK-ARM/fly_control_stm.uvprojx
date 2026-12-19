@@ -341,7 +341,7 @@
               <MiscControls></MiscControls>
               <Define>USE_PWR_LDO_SUPPLY,USE_HAL_DRIVER,STM32H743xxf,ARM_MATH_CM7,STM32H743xx,__FPU_PRESENT=1U, __FPU_USED=1U, ARM_MATH_CM7</Define>
               <Undefine></Undefine>
-              <IncludePath>../Core/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Drivers/CMSIS/Include;../bsp;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS;../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F;../application;../algorithm;../Middlewares/Third_Party/common;../Middlewares/Third_Party;../Middlewares/Third_Party/standard;../Middlewares/Third_Party/minimal</IncludePath>
+              <IncludePath>../Core/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Drivers/CMSIS/Include;../bsp;../bsp/imu;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS;../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F;../application;../algorithm;../Middlewares/Third_Party/common;../Middlewares/Third_Party;../Middlewares/Third_Party/standard;../Middlewares/Third_Party/minimal</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -1077,6 +1077,51 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>bsp/imu</GroupName>
+          <Files>
+            <File>
+              <FileName>bsp_platform.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\bsp_platform.c</FilePath>
+            </File>
+            <File>
+              <FileName>bmi088.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\bmi088.c</FilePath>
+            </File>
+            <File>
+              <FileName>icm42688p.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\icm42688p.c</FilePath>
+            </File>
+            <File>
+              <FileName>icm45686.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\icm45686.c</FilePath>
+            </File>
+            <File>
+              <FileName>icm_acq.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\icm_acq.c</FilePath>
+            </File>
+            <File>
+              <FileName>imu_api.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\imu_api.c</FilePath>
+            </File>
+            <File>
+              <FileName>imu_calib.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\imu_calib.c</FilePath>
+            </File>
+            <File>
+              <FileName>imu_frame.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\bsp\imu\imu_frame.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Middlewares/FreeRTOS</GroupName>
           <GroupOption>
             <CommonProperty>
@@ -1722,6 +1767,11 @@
               <FileName>INS_task.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\application\INS_task.c</FilePath>
+            </File>
+            <File>
+              <FileName>imu_learning.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\imu_learning.c</FilePath>
             </File>
             <File>
               <FileName>flow_rx.c</FileName>

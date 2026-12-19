@@ -10,7 +10,7 @@ typedef enum
 	Aircraft_ZERO_FORCE = 0, 
 	Aircraft_InRing_P,    
 	Aircraft_InRing_R,	
-	Aircraft_OutRing_R,
+	Aircraft_IMU_LEARN,   /* B=2 C=1 静止学习，保留原模式编号 */
 	
 	Aircraft_RUN_ADRC,//ADRC正常运行
 	Aircraft_Auto,  //自动运行

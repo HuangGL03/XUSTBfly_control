@@ -1,6 +1,10 @@
 # XUSTBfly_control
 
-基于 **STM32H743VIH6** 和 **FreeRTOS** 的双电机扑翼飞行器控制固件。飞控用 BMI088 解算姿态，通过下视光流与测距模块估计机体前向、右向速度及离地高度。遥控器和上位机通过 MAVLink 提供控制输入，同一链路回传航向角和心跳。
+基于 **STM32H743VIH6** 和 **FreeRTOS** 的双电机扑翼飞行器控制固件。上电时按 **BMI088 → ICM45686 → ICM42688P** 的顺序选择第一颗初始化成功的 IMU。飞控通过下视光流与测距模块估计水平速度和离地高度，通过 MAVLink 接收遥控器及上位机指令，并回传航向角和心跳。
+
+[编译与上电检查](#编译与上电检查) · [遥控开关](#飞行模式与控制) · [静止学习](#静止学习) · [IMU 接线与标定](docs/imu-migration.md) · [调试参数](#主要调试参数) · [主机测试](#主机测试)
+
+> **首次上电请断开电机动力，遥控器置于 B=0、C=0。** 进入静止学习档会停机。若当前已在光流模式，B=2、C=1 会保持光流，必须先切回停机才能按下文步骤开始学习。
 
 ## 工程目录
 
@@ -9,18 +13,21 @@
 | [Core/](Core/) | 时钟、GPIO、串口、DMA、SPI、I²C、PWM、RTOS 任务创建及中断入口 |
 | [application/](application/) | 姿态解算任务、飞行模式和混控、ADRC、MAVLink 收发、光流接收与快照 |
 | [algorithm/](algorithm/) | 通用 PID、滤波、光流解算和光流模式参数 |
-| [bsp/](bsp/) | BMI088、SPL06、板级 SPI 访问和软件环形缓冲区 |
+| [bsp/](bsp/) | 三款 IMU 的统一接口与驱动、SPL06、微秒时钟、板级 SPI 访问和软件环形缓冲区 |
 | [Drivers/](Drivers/) | STM32H7 HAL、CMSIS 及其依赖 |
 | [Middlewares/Third_Party/](Middlewares/Third_Party/) | FreeRTOS 10.3.1 和 MAVLink C 头文件 |
 | [MDK-ARM/](MDK-ARM/) | Keil 工程、启动汇编与设备调试配置 |
+| [docs/](docs/) | 三款 IMU 的引脚、坐标系、标定方法及 Keil Watch 变量 |
+| [tests/](tests/) | 在电脑上运行的驱动、姿态解算和模式切换测试 |
 | [fly_control_stm.ioc](fly_control_stm.ioc) | STM32CubeMX 外设及引脚配置 |
 
 ## 运行架构
 
 ```mermaid
 flowchart LR
-    IMU["BMI088 · SPI1"] --> INS["INS · 姿态解算"]
-    BARO["SPL06 · I²C2"] --> INS
+    IMU["BMI088 · SPI1 / ICM45686、ICM42688P · SPI4"] --> ACQ["自动选用一颗 · 统一 IMU 采集"]
+    ACQ --> INS["INS · 姿态解算"]
+    BARO["可选 SPL06 · I²C2"] -.-> INS
     SENSOR["下视光流与测距 · USART2"] --> RX["FLOW_RX · DMA 环形接收"]
     RX --> EST["光流与离地高度估计"]
     INS --> EST
@@ -37,7 +44,8 @@ flowchart LR
 
 | 任务 | 优先级 | 栈大小（32 位字） | 调度与职责 |
 | --- | --- | ---: | --- |
-| `INS` | High | 256 | 每轮延时 1 tick。读取 BMI088、更新姿态，按循环次数分频处理气压数据 |
+| `bmi_acq` / `icm_parse` | 最高（6） | 512 / 384 | 仅创建所选型号的采集任务；BMI088 每 1 ms 轮询，ICM 由 DRDY + DMA 唤醒解析 |
+| `INS` | High | 512 | 按 1 ms 节拍读取 IMU 快照，仅对新时间戳解算姿态；启用 SPL06 时每 20 ms 读取气压数据 |
 | `FLY_CTRL` | Normal | 256 | 每轮延时 1 tick。复制光流快照、选择模式、计算控制量、写入 PWM |
 | `FLOW_RX` | Normal | 512 | 接收期间每轮延时 2 tick。读取 USART2 循环 DMA 中的新字节并派发整帧 |
 | `MAV_LINK` | Normal | 768 | 每轮延时 10 ms。排空 USART3 软件环形缓冲区，解析指令并按周期发送遥测 |
@@ -50,8 +58,9 @@ flowchart LR
 | 外设 | 引脚及配置 | 用途 |
 | --- | --- | --- |
 | MCU | STM32H743VIH6，系统时钟 480 MHz | Cortex-M7 飞控主控 |
-| SPI1 | PA5 SCK、PA6 MISO、PD7 MOSI；片选 PC15、PB2 | BMI088 角速度和加速度采集 |
-| I²C2 | PB10 SCL、PB11 SDA | SPL06 气压计 |
+| SPI1 | PA5 SCK、PA6 MISO、PD7 MOSI；加速度片选 PC15、陀螺片选 PB2 | BMI088 角速度和加速度采集 |
+| SPI4 | PE12 SCK、PE13 MISO、PE14 MOSI、PE11 CS、PE15 DRDY；Mode 0，15 MHz | ICM45686 / ICM42688P，DMA2 Stream1 RX、Stream2 TX |
+| I²C2 | PB10 SCL、PB11 SDA | 可选 SPL06 气压计，默认关闭 |
 | USART2 | PD5 TX、PD6 RX，115200 baud，8N1 | 接收下视光流与测距模块的 MAVLink 数据 |
 | USART3 | PD8 TX、PD9 RX，460800 baud，8N1 | 接收遥控及上位机指令，发送飞控遥测 |
 | TIM3 | CH4 / PB1 左电机，CH3 / PB0 右电机 | 电调 PWM |
@@ -61,7 +70,9 @@ TIM3 和 TIM5 的 PWM 周期均为 20 ms。正常控制时，代码将电机指�
 
 ## 飞行模式与控制
 
-串口遥控输入取自 `RC_CHANNELS_OVERRIDE`。CH1–CH4 分别作为横滚、俯仰、油门和偏航输入，B、C、E、F 开关分别取自 CH6、CH7、CH5、CH8。下表的 0、1、2 对应固件解码后的开关状态。进入光流模式后，拨到 **B=2、C=0** 可直接切回普通 RUN，右杆恢复给定姿态，基础推力取当前左油门杆位。拨到 **B=0、C=0** 进入停机，其余组合保持光流模式。
+串口遥控输入取自 `RC_CHANNELS_OVERRIDE`。CH1–CH4 分别控制横滚、俯仰、油门和偏航。B、C、E、F 分别取自 CH6、CH7、CH5、CH8。下表的 0、1、2 对应固件解码后的开关状态。
+
+**先看当前模式，再看拨杆组合。** 若上一个控制周期处于 `Aircraft_FLOW_RUN`，只有 **B=0、C=0** 切到停机，或 **B=2、C=0** 切到普通 RUN。其余组合均保持光流模式。此时 C=1 允许右杆接管水平控制，右杆回中后交回上位机。退出光流后按下表选档。
 
 | 遥控组合 | 模式 | 控制行为 |
 | --- | --- | --- |
@@ -71,22 +82,47 @@ TIM3 和 TIM5 的 PWM 周期均为 20 ms。正常控制时，代码将电机指�
 | B=0，C=2 | `Aircraft_RUN_ADRC` | 保留姿态外环，使用 ADRC 计算三个轴的角速度控制输出 |
 | B=2，C=2，E≠2 | 上位机辅助 `Aircraft_Auto` | 上位机提供滚转、俯仰目标及附加推力。遥控器保留基础油门和航向调整 |
 | B=2，C=2，E=2 | 俯仰内环调试 | 进入内环调试分支，优先于 Auto |
-| B=2，C=1 | 横滚外环调试 | 进入横滚外环参数调试分支 |
+| B=2，C=1 | 静止学习 `Aircraft_IMU_LEARN` | 取代原横滚外环调试档。双电机 1000 μs、双舵机 900 μs，学习三轴陀螺剩余零偏 |
 | 其余组合 | 停机 | 落入停机分支 |
 
 姿态外环根据角度误差给出目标角速度，角速度内环产生控制量。普通飞行、上位机辅助和光流模式使用 PID 内环。混控用左右电机差动实现横滚，左右舵机差动实现俯仰，同向偏转实现偏航。手动飞行分支还包含横滚配平与试验性翻滚逻辑。 [遥控解码](application/mavlink.c) · [模式与混控](application/Aircraft_ctrl_task.c) · [ADRC](application/adrc.c)
 
+### 静止学习
+
+1. **进入**　断开电机动力，将机体放稳，油门归低。从 B=0、C=0 开始，先拨 C=1，再拨 B=2。Keil 中确认 `aircraft_control.aircraft_behaviour` 为 `Aircraft_IMU_LEARN`（编号 3）。
+2. **学习**　连续静止 3 秒后开始更新。看到 `g_imu_learning.stationary=1` 后再静置约 40 秒。若搬动机体、加速度异常或采样不连续，程序保留已学零偏，重新计算连续静止时间。
+3. **退出**　先将 B 拨回 0，再将 C 拨回 0。**B=2 时直接把 C 拨回 0 会进入 RUN。** 退出后零偏固定，继续用于姿态解算、角速度环和光流旋转补偿。再次进入可以继续学习，重启后清除 RAM 中的学习值。
+
+| Keil Watch | 检查内容 |
+| --- | --- |
+| `g_imu_active_type` | 0 未选中，1 ICM45686，2 ICM42688P，3 BMI088 |
+| `g_imu_learning.enabled` / `stationary` | 前者为 1 表示已进入学习档，后者为 1 表示正在更新 |
+| `g_imu_learning.still_ms` / `reject` | 连续静止时间及本帧未通过判定的原因，见[判定条件与原因码](docs/imu-migration.md#静止学习模式) |
+| `g_imu_learning.bias_dps` | 机体系 X、Y、Z 轴学到的剩余零偏，单位 °/s。手填表采用板子坐标系和 rad/s，不能直接照抄 |
+| `imu_data.INS_gyro[1]` / `g_yaw` | 观察静止时偏航轴角速度的均值和连续一分钟的航向变化 |
+
+[静止学习模块](application/imu_learning.c)仅在学习档使用角速度、加速度模长和方向变化判断机体是否静止。各飞行模式沿用原 Madgwick 修正方式。学习不会清零当前航向，缓慢匀速偏航可能被当作零偏，学习时请将机体固定。
+
 ### 姿态解算
 
-INS 对 BMI088 原始读数扣除零偏并转换物理单位，逐轴通过二阶低通，再用 Madgwick 算法更新姿态。当前使用代码内的板级零偏参数。飞控使用欧拉角和角速度反馈，光流与航向遥测通过临界区复制带有效标志和时间戳的 `FlowAttitude_t` 快照。控制内部欧拉角以度为单位，航向遥测以 rad 为单位。 [INS 实现](application/INS_task.c) · [坐标示意图](Diagram%20of%20the%20coordinate%20system.jpg)
+三款 IMU 默认关闭上电自动标定，统一输出带微秒时间戳的加速度和角速度。BMI088 沿用原工程的手填零偏，两款 ICM 的表目前为零，需按样机填写实测值。[零偏表](bsp/imu/imu_calib.c) · [标定开关](bsp/bsp_config.h)
+
+BMI088 的固定偏航补偿已关闭。[INS_task.c](application/INS_task.c) 中的 `INS_BMI_YAW_STEP_DEG=0.0f` 会跳过原来每 115 ms 增加 0.005° 的修正。这个开关独立于手动标定和静止学习。
+
+INS 将统一输出转换到原控制器使用的轴序和单位，通过 10 Hz 二阶低通后调用原 Madgwick 算法。ICM45686 按 800 Hz 配置滤波，其他型号按 1000 Hz。积分步长取实际采样时间差，重复帧不重复积分。飞控姿态和角速度分别使用 °、°/s，光流与航向遥测使用 rad、rad/s，通过临界区复制完整快照。
+
+每台样机可手填悬停姿态零点。记录平稳悬停时的 `g_pitch` 和 `g_roll`（°），落地停机后在 Keil Watch 分别填入 `g_hover_pitch_zero_deg` 和 `g_hover_roll_zero_deg`。控制姿态用解算角减去对应零点，光流测距投影采用原安装基准。Watch 修改只在本次运行有效，将实测值填入源码中的变量初始值可在重新编译烧录后保留。 [悬停零点变量](application/INS_task.c)
+
+飞控等到首帧有效姿态后才按遥控开关选择飞行模式。启动失败、标定失败或姿态无效时进入停机分支。已经有有效姿态时，采样暂停期间控制器继续使用最近一次有效姿态。型号识别、硬件连接、标定和测试说明见 [三款 IMU 迁移说明](docs/imu-migration.md)。 [INS 实现](application/INS_task.c) · [坐标示意图](Diagram%20of%20the%20coordinate%20system.jpg)
 
 ### 光流水平控制与定高
 
 1. 光流估计将 `OPTICAL_FLOW_RAD` 的积分角位移按时间换算为角速度，用机载 IMU 消除镜头旋转造成的视野运动。换算成探头的平移速度后，再扣除探头绕旋转中心运动的速度，结合倾角和旋转中心升降速度，求得沿当前航向的前向、右向速度。
 2. 高度估计可由 `OPTICAL_FLOW_RAD.distance` 或 `DISTANCE_SENSOR.current_distance` 更新。探头在旋转中心正下方 5.5 cm，定高使用旋转中心高度，按 `(斜距 + 0.055 m) × cos(roll) × cos(pitch)` 计算。光流速度解算使用 106 帧旋转中心高度的差分补偿升降分量。速度和高度分别低通，并使用独立的有效标志。
 3. `FLOW_RUN_XY_VELOCITY_ENABLE=0` 时，上位机直接给定俯仰和横滚，两轴分别限幅到 ±30° 后送入姿态环。C=1 时，右杆超出死区即可接管，沿用普通 RUN 的摇杆到角度映射，回中后交回上位机。上位机指令缺失、停用或超过 1500 ms 时，目标角为 0°。若重新启用水平速度环，低通后的 X、Y 速度分别按 3.5、4.0 缩放后送入速度 PID，再由速度 PID 产生目标角。
-4. 高度环用高度误差和垂直速度计算推力。P 项修正高度偏差，D 项抑制实际升降，I 项缓慢修正维持高度所需的基础推力。测距首次有效或恢复时，以当前推力初始化积分并重建速度差分。积分增量设有速率上限，推力限幅或限速时只允许积分朝减轻受限的方向变化。
-5. 测距失效时，基础推力按限速过渡到手动油门映射。将 `FLOW_RUN_HEIGHT_ENABLE` 设为 0 可用手动油门保留当前水平控制方式。
+4. 从 RUN 切入定高时，锁存切换帧的油门杆值作为悬停基准。基础推力按 `Left_Y × 5.40` 计算，范围为 0–540。例如 80% 油门对应 432。首次测距有效时，高度环用该值初始化积分，随后通过 P、I、D 修正推力，仍跟踪 1.0 m 的目标高度。测距有效期间移动油门杆不会重新设定基准，退出到 RUN 再次切入时重新取值。
+5. P 项修正高度偏差，D 项抑制实际升降，I 项缓慢修正维持高度所需的基础推力。积分增量设有速率上限，推力限幅或限速时只允许积分朝减轻受限的方向变化。
+6. 测距失效时，基础推力仍按限速过渡到手动回退值（油门杆值 × 3.40）。首次建立高度跟踪后若发生测距中断，恢复时用当时的限速后推力重新初始化积分。将 `FLOW_RUN_HEIGHT_ENABLE` 设为 0 可用手动油门保留当前水平控制方式。
 
 观测有效性受斜距、倾角、积分时间和 IMU 数据时效等条件约束。速度和高度过期或无效时，快照将相应字段置为 `NaN`。光流质量值会保留供调试，当前速度有效性判定依据几何、时间及数值范围。 [观测快照](application/mavlink_flow.c) · [速度与高度解算](algorithm/optical_flow.c) · [闭环实现](application/Aircraft_ctrl_task.c)
 
@@ -107,7 +143,7 @@ INS 对 BMI088 原始读数扣除零偏并转换物理单位，逐轴通过二�
 
 ### QGC 速度环调试
 
-当前编译配置 `MAVLINK_QGC_FLOW_DEBUG_ENABLE=1`。飞控通过 USART3 发送两路 `DEBUG_VECT`（ID 250），各 10 Hz，心跳为 1 Hz。期望与实测速度取自同一个飞控周期，单位 m/s。
+当前编译配置 `MAVLINK_QGC_FLOW_DEBUG_ENABLE=0`，发送下节所述的 yaw 遥测。将其设为 `1` 并重新编译后，飞控通过 USART3 发送两路 `DEBUG_VECT`（ID 250），各 10 Hz，心跳为 1 Hz。期望与实测速度取自同一个飞控周期，单位 m/s。
 
 | 组件 ID | 名称 | `x`（前向） | `y`（右向） | `z` |
 | --- | --- | --- | --- | --- |
@@ -146,6 +182,18 @@ INS 对 BMI088 原始读数扣除零偏并转换物理单位，逐轴通过二�
 
 ## 主要调试参数
 
+### 样机配平和陀螺零偏
+
+| 参数 | 当前值 | 源文件 |
+| --- | --- | --- |
+| `LEFT_MOTOR_PWM_OFFSET` / `RIGHT_MOTOR_PWM_OFFSET` | 左 +50 μs，右 0 μs | [Aircraft_ctrl_task.c](application/Aircraft_ctrl_task.c) |
+| `g_hover_pitch_zero_deg` / `g_hover_roll_zero_deg` | 俯仰 1.1°，横滚 2.1° | [INS_task.c](application/INS_task.c) |
+| `LEARN_HOLD_US` / `LEARN_TIME_CONSTANT_S` | 连续静止 3 秒，学习时间常数 8 秒 | [imu_learning.c](application/imu_learning.c) |
+
+两个电机的偏置在各自的 PWM 映射后相加，最终限幅到 1000–1900 μs。停机和静止学习档直接输出 1000 μs，绕过偏置。换机前请先核对左右电机偏置和悬停零点。
+
+### 光流和定高
+
 光流解算、水平控制和定高参数集中在 [flow_config.h](algorithm/flow_config.h)。以下是仓库当前默认值，推力指令沿用工程内部量纲。
 
 | 参数 | 当前值 | 用途 |
@@ -154,19 +202,19 @@ INS 对 BMI088 原始读数扣除零偏并转换物理单位，逐轴通过二�
 | `FLOW_RUN_TARGET_HEIGHT_M` | 1.0 m | 旋转中心离地高度目标 |
 | `FLOW_RUN_HEIGHT_KP/KI/KD` | 68.0 / 3.0 / 20.0 | 高度 P、I、D 增益，I 按秒积分，D 使用垂直速度 |
 | `FLOW_RUN_HEIGHT_I_SLEW` | 3.5 /s | 高度积分项最大变化速率 |
-| `FLOW_RUN_THRUST_MAX` | 340 | 混控前的基础推力上限 |
+| `FLOW_RUN_THRUST_MAX` | 540 | 定高模式混控前的基础推力上限 |
 | `FLOW_RUN_THRUST_SLEW` | 250 /s | 混控前基础推力的变化率限制 |
 | `FLOW_RUN_XY_VELOCITY_ENABLE` | 0 | 光流模式使用直接姿态指令 |
 | `FLOW_RUN_ATTITUDE_MAX_DEG` | 30.0° | 上位机目标角的单轴限幅 |
 | `FLOW_RUN_XY_MAX_MPS` | 3.0 m/s | 启用速度环时的单轴速度给定限值 |
-| `FLOW_XY_FILTER_TAU_S` / `FLOW_HEIGHT_FILTER_TAU_S` | 0.02 s / 0.02 s | 水平速度及离地高度的低通时间常数 |
+| `FLOW_XY_FILTER_TAU_S` / `FLOW_HEIGHT_FILTER_TAU_S` | 0.07 s / 0.05 s | 水平速度及离地高度的低通时间常数 |
 | `FLOW_RUN_VZ_FILTER_TAU_S` | 0.08 s | 高度差分得出的升降速度低通时间常数 |
 | `FLOW_MIN_DISTANCE_M` / `FLOW_MAX_DISTANCE_M` | 0.08–4.0 m | 光流估计接受的斜距范围 |
 | `FLOW_SENSOR_OFFSET_Z_M` | 0.055 m | 探头沿机体正下方距旋转中心的距离 |
 | `FLOW_MIN_TILT_COS` | 0.5 | 高度与光流速度共用的倾角投影系数下限，对应 60° 合成倾角 |
 | `FLOW_TIMEOUT_MS` / `FLOW_IMU_TIMEOUT_MS` | 100 ms / 10 ms | 光流与测距有效期、光流解算允许的 IMU 数据年龄 |
 
-Keil 调试器中可查看 `aircraft_control.flow_data` 的原始和滤波后速度、高度及有效位。其 `control` 子结构提供控制目标、PID 输出和执行器 CCR；`PID_flow_height.Iout` 表示当前高度环的积分补偿，`flow_run.thrust` 是限速后的混控前推力指令。比较这些量可以区分测量失效、控制输出饱和和基础推力偏差。
+Keil 调试器中可查看 `aircraft_control.flow_data` 的原始和滤波后速度、高度及有效位。其 `control` 子结构提供控制目标、PID 输出和执行器 CCR；`flow_run.run_hover_thrust` 记录从 RUN 切入时的悬停推力，`PID_flow_height.Iout` 是包含初值的当前积分项，`flow_run.thrust` 是限速后的混控前推力指令。比较这些量可以区分测量失效、控制输出饱和和基础推力偏差。
 
 ## 编译与上电检查
 
@@ -178,15 +226,30 @@ Keil 调试器中可查看 `aircraft_control.flow_data` 的原始和滤波后速
    ```
 
 2. 使用 Keil MDK-ARM 5 打开 [MDK-ARM/fly_control_stm.uvprojx](MDK-ARM/fly_control_stm.uvprojx)。工程配置使用 ARM Compiler 6.19 和 `Keil.STM32H7xx_DFP.3.0.0` 设备包。
-3. 选择 `fly_control_stm` 目标并执行 **Build**。构建输出位于 `MDK-ARM/fly_control_stm/`，其中 `fly_control_stm.axf` 用于调试，`fly_control_stm.hex` 用于烧录。
+3. 选择 `fly_control_stm` 目标并执行 **Rebuild**。构建输出位于 `MDK-ARM/fly_control_stm/`，其中 `fly_control_stm.axf` 用于调试，`fly_control_stm.hex` 用于烧录。
 4. 连接与飞控板匹配的 SWD 调试器，在 Keil 中选择实际使用的调试器及 STM32H743 对应的 Flash 算法，再执行 **Download**。
-5. 台架上将遥控置于停机组合并断开动力输出，检查 `HEARTBEAT`、航向角符号和 `V2_EXTENSION` 回显。通过 Keil 查看光流速度与高度，并核对电机与舵机通道及停机脉宽。
+5. 台架上将遥控置于停机组合并断开动力输出，保持飞行器水平静止，等待 `g_imu_init_ok=1`、`imu_data.IMU_init_flag=1`。检查 `HEARTBEAT`、航向角符号和 `V2_EXTENSION` 回显。通过 Keil 查看光流速度与高度，并核对电机与舵机通道及停机脉宽。
 
 [CubeMX 配置](fly_control_stm.ioc) 可用于查阅引脚和外设。任务定义、串口回调和部分外设初始化包含手工修改，重新生成代码时应检查这些文件的差异。
 
+## 主机测试
+
+在仓库根目录运行以下命令。Windows 需要 Python 3 和 Visual Studio C++ Build Tools。脚本在临时目录编译并运行测试，不连接飞控。
+
+```powershell
+py -3 tests/imu/run_tests.py
+py -3 tests/ins/run_tests.py
+```
+
+- [IMU 驱动测试](tests/imu/test_imu.c)覆盖芯片识别、初始化回退、数据解码、DMA、轮询与标定。
+- [INS 测试](tests/ins/test_ins.c)覆盖三款芯片的轴序、采样时间、静止学习、中断与冻结。
+- [模式切换测试](tests/ins/test_mode.c)检查学习档四路 PWM、退出后航向锁定、光流保持及俯仰调试等分支。
+
+以上测试使用模拟输入。实机仍需核对传感器方向、静止漂移和执行器输出。
+
 ## 当前实现边界
 
-- 光流模式控制的是沿当前航向的水平速度和相对地面的高度。在斜坡或地面高度突变处，测距跟随所观测的地面。光流速度可用性也受地面纹理和光照影响。
-- SPL06 已接入采集和参考高度计算，气压高度控制量尚未叠加到电机输出。光流定高使用下视测距。
+- 光流模式默认接收俯仰、横滚目标，水平速度环默认关闭。定高以观测到的地面为参考，斜坡或地面高度突变会改变测距值。地面纹理和光照会影响光流速度的可用性。
+- 光流定高使用下视测距。可选的 SPL06 默认关闭，将 `BSP_ENABLE_SPL06` 设为 1 可启用采集和参考气压高度计算。
 - 当前模式选择没有独立的遥控断流超时停机判定。光流观测超时和上位机水平速度指令超时分别由各自逻辑处理。
 - 高度与姿态增益、IMU 偏置和执行器中位与当前样机有关。更换板卡、机械结构或传感器安装方向后，需重新核对轴向、零偏和输出行程。

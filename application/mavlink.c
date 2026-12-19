@@ -424,15 +424,16 @@ void Mavlink_Msg_Handle(mavlink_message_t msg)
     elrs_data.channels[14] = packet.chan15_raw;
     elrs_data.channels[15] = packet.chan16_raw;
 	elrs_data.Left_X = float_Map_with_median(elrs_data.channels[3], 1000, 2000, 1500, -100, 100);
-    elrs_data.Left_Y = float_Map_with_median(elrs_data.channels[2], 1000, 2000, 1500, 0, 100);
+    float left_y = float_Map_with_median(elrs_data.channels[2], 1000, 2000, 1500, 0, 100);
     float right_x = float_Map_with_median(elrs_data.channels[0], 1000, 2000, 1500, -100, 100);
     float right_y = float_Map_with_median(elrs_data.channels[1], 1000, 2000, 1500, -100, 100);
     elrs_data.S1 = float_Map_with_median(elrs_data.channels[8], 1000, 2000, 1500, 0, 100);
     elrs_data.S2 = float_Map_with_median(elrs_data.channels[9], 1000, 2000, 1500, 0, 100);
     elrs_data.A = elrs_data.channels[10] > 1500 ? 1 : 0;
     elrs_data.D = elrs_data.channels[11] > 1500 ? 1 : 0;
-    /* 同一帧的模式开关和右杆一起发布，供模式切换和光流接管使用。 */
+    /* 同帧发布油门、模式开关和右杆，确保切入定高时锁存对应的油门。 */
     taskENTER_CRITICAL();
+    elrs_data.Left_Y = left_y;
     elrs_data.Right_X = right_x;
     elrs_data.Right_Y = right_y;
     elrs_data.B = (elrs_data.channels[5] < 1200) ? 0 : ((elrs_data.channels[5] > 1800) ? 2 : 1);

@@ -119,56 +119,34 @@ BMI08_INTF_RET_TYPE bmi08_i2c_write(uint8_t reg_addr, const uint8_t *reg_data, u
 	return 0;
 }
 
-/*!
- * SPI read function map to COINES platform
- */
+/* Propagate transfer errors so the BMI088 poller publishes only complete reads. */
 BMI08_INTF_RET_TYPE bmi08_spi_read(uint8_t reg_addr, uint8_t *reg_data, uint32_t len, void *intf_ptr)
 {
-    //struct coines_intf_config intf_info = *(struct coines_intf_config *)intf_ptr;
-    uint8_t device_addr = *(uint8_t*)intf_ptr;
-    
-	reg_addr |= 0x80;
-    SPI_IMU_CS_L(device_addr);
-    /* 写入要读的寄存器地址 */
-    SPI1_ReadWriteByte(reg_addr);
-    /* 读取寄存器数据 */
-    while(len)
-	{
-		*reg_data = SPI1_ReadWriteByte(0x00);
-		len--;
-		reg_data++;
-	}
-    SPI_IMU_CS_H(device_addr);
-
-    //return coines_read_spi(intf_info.bus, intf_info.dev_addr, reg_addr, reg_data, (uint16_t)len);
-	return 0;
+    uint8_t device = *(const uint8_t *)intf_ptr;
+    uint8_t discard;
+    SPI_IMU_CS_L(device);
+    HAL_StatusTypeDef status = SPI1_TransferByte(reg_addr | 0x80U, &discard);
+    for (uint32_t i = 0; i < len && status == HAL_OK; ++i) {
+        status = SPI1_TransferByte(0U, &reg_data[i]);
+    }
+    SPI_IMU_CS_H(device);
+    return status == HAL_OK ? BMI08_OK : BMI08_E_COM_FAIL;
 }
 
-/*!
- * SPI write function map to COINES platform
- */
-BMI08_INTF_RET_TYPE bmi08_spi_write(uint8_t reg_addr, const uint8_t *reg_data, uint32_t len, void *intf_ptr)
+BMI08_INTF_RET_TYPE bmi08_spi_write(uint8_t reg_addr, const uint8_t *reg_data,
+                                    uint32_t len, void *intf_ptr)
 {
-    //struct coines_intf_config intf_info = *(struct coines_intf_config *)intf_ptr;
-
-    uint8_t device_addr = *(uint8_t*)intf_ptr;
-    //return coines_write_spi(intf_info.bus, intf_info.dev_addr, reg_addr, (uint8_t *)reg_data, (uint16_t)len);
-	SPI_IMU_CS_L(device_addr);
-    /* 写入要读的寄存器地址 */
-    /* 写入要读的寄存器地址 */
-    SPI1_ReadWriteByte(reg_addr);
-    /* 写寄存器数据 */
-	for(int i = 0; i < len; i++)
-	{
-		SPI1_ReadWriteByte(reg_data[i]);
-	}
-    SPI_IMU_CS_H(device_addr);
-	return 0;
+    uint8_t device = *(const uint8_t *)intf_ptr;
+    uint8_t discard;
+    SPI_IMU_CS_L(device);
+    HAL_StatusTypeDef status = SPI1_TransferByte(reg_addr, &discard);
+    for (uint32_t i = 0; i < len && status == HAL_OK; ++i) {
+        status = SPI1_TransferByte(reg_data[i], &discard);
+    }
+    SPI_IMU_CS_H(device);
+    return status == HAL_OK ? BMI08_OK : BMI08_E_COM_FAIL;
 }
 
-/*!
- * Delay function map to COINES platform
- */
 void bmi08_delay_us(uint32_t period, void *intf_ptr)
 {
     //coines_delay_usec(period);

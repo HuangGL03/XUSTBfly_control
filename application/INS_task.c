@@ -1,120 +1,85 @@
- /**
- ********************************************************
- * @file      INS_TASK.c/h
- * @brief     IMUÊı¾İ´¦ÀíÈÎÎñ.°åÔØÓĞÁ½¸öIMU£¬Ä¿Ç°ÅäÖÃµÄÊÇBMI088£¬SPI¶ÁÈ¡Êı¾İ
- *            Ö»×öÁËÊı¾İ½ÓÊÕ£¬Ã»ÓĞ×ËÌ¬½âËãºÍÈ¥ÁãÆ®
- *            Ä¿Ç°´úÂë´æÔÚÒ»Ğ©ÎÊÌâ£¬¼ÓËÙ¶È¼Æ½âËã½Ç¶ÈÒì³££¬µ«ÍÓÂİÒÇÕı³££¬Ê¹ÓÃ½Ç¶ÈÊ±Ê¹ÓÃ
- *            INS_angle_gyro[2]Õâ¸öÊı×éÀïµÄ×ËÌ¬£¬ÒòÎªÃ»ÓĞ¼ÓËÙ¶È¼Æ¸¨ÖúĞ£×¼£¬½Ç¶È»ı·Ö´ÓÆô¶¯×´Ì¬¿ªÊ¼
- *            ¹ØÓÚĞ£×¼£ºhttps://gitee.com/Enhe1988/flight-commander²Î¿¼Õâ¸ö´úÂëµÄreadme
- *            
- *            1.0.1°æ±¾¸üĞÂ£ºÕÒµ½ÁË¼ÓËÙ¶È¼Æ³öÎÊÌâµÄÔ­Òò£¬ÔÚÊı¾İ×ª»»Ê±¶ÔÖØÁ¦¼ÓËÙ¶È´¦ÀíÉÙÁËÁ½¸öÖáµ¼ÖÂÒì³£
- *            ĞŞ¸´ÁËÕâ¸öÎÊÌâ
- * @note       
- * @history
- *  Version    Date            Author          Modification
- *  V1.0.1     2025.10.16      ÕÅÕ×²©          1. done
- *
- ********************************************************
+/**
+ * @file INS_task.c
+ * @brief Unified IMU acquisition, legacy XUST attitude and flow interfaces.
+ * Original Madgwick integration by å¼ å…†åš (2025-10-16).
+ * Driver source and hardware assumptions are documented in README.md.
  */
-
 #include "INS_task.h"
-#include "cmsis_os.h"
-#include <math.h>
-#include "bmi088_mm.h"
-#include "common.h"
-#include "string.h"
-#include "main.h"
-#include "pid.h"
-#include "ahrs.h"
-#include "spl06.h"  
 #include "biquad_filter.h"
+#include "bsp_config.h"
+#include "bsp_platform.h"
+#include "imu_api.h"
+#include "imu_calib.h"
+#include "imu_learning.h"
+#include "cmsis_os.h"
+#include "i2c.h"
+#include "spl06.h"
+#include <math.h>
+#include <string.h>
 
-#define GRAVITY_EARTH  (9.80665f)
-#define SAMPLE_FREQ 1000.0f
-#define M_PI 3.14159265358979323846f
+#define INS_PI_F 3.14159265358979323846f
+#define INS_MAX_INTEGRATION_GAP_US 10000U
+#define INS_BMI_YAW_STEP_DEG 0.0f /* Legacy step per 115 ms, disabled. */
+#define INS_PITCH_ALIGNMENT_DEG 1.1f
+#define INS_ROLL_ALIGNMENT_DEG 2.1f
 
-struct bmi08_sensor_data bmi08_accel;
-struct bmi08_sensor_data bmi08_gyro;
-struct bmi08_sensor_data bmi08_accel_offset; // Ğ£×¼Ê¹ÓÃÊı¾İÊµÀı»¯
-struct bmi08_sensor_data bmi08_gyro_offset;
-
-int8_t rslt;
-struct bmi08_dev bmi08;
-SPL06_t spl06_inst;   
-extern I2C_HandleTypeDef hi2c2; // I2C½Ó¿Ú
-
-IMU_data_t imu_data; // IMUÊı¾İ½á¹¹ÌåÊµÀı»¯
-
-float accgyroval[6];
-int test_speed = 0;
-uint32_t current_time = 0;
-uint32_t prev_time = 0;
-float dt = 0;
-float timing_time = 0.001f;
-
-static fp32 INS_gyro[3] = {0.0f, 0.0f, 0.0f};
-static fp32 INS_accel[3] = {0.0f, 0.0f, 0.0f};
-static fp32 INS_mag[3] = {0.0f, 0.0f, 0.0f};
-static fp32 INS_quat[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-fp32 INS_angle[3] = {0.0f, 0.0f, 0.0f};      // euler angle, unit rad.Å·À­½Ç µ¥Î» rad
-fp32 angle[3] = {0.0f, 0.0f, 0.0f}; 
+#if BSP_ENABLE_SPL06
+SPL06_t spl06_inst;
+#endif
+IMU_data_t imu_data;
+static FlowAttitude_t flow_attitude;
+volatile ImuData g_imu_live;
+volatile uint8_t g_imu_init_ok;
+volatile uint32_t g_imu_loop_count;
 
 volatile float beta = 0.1f;
 volatile float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-float g_roll = 0.0f;  // ÎïÀíºá¹ö½Ç (ÈÆXÖá, ×ó)
-float g_pitch = 0.0f; // ÎïÀí¸©Ñö½Ç (ÈÆYÖá, Ç°)
-float g_yaw = 0.0f;   // ÎïÀíÆ«º½½Ç (ÈÆZÖá, ÏÂ) (!!! Õâ¸ö»áÆ¯ÒÆ !!!)
+float g_roll, g_pitch, g_yaw;
+/* In Keil Watch, enter the g_pitch and g_roll readings at steady hover. */
+volatile float g_hover_pitch_zero_deg = INS_PITCH_ALIGNMENT_DEG;
+volatile float g_hover_roll_zero_deg = INS_ROLL_ALIGNMENT_DEG;
+static BiquadFilter_t gyro_filter[3], accel_filter[3];
+static float nominal_dt;
+static uint32_t previous_us;
+static bool have_previous;
+static uint32_t last_comp_ms;
 
-// ====================================================================
-// ÊµÀı»¯ 6 ¸öÂË²¨Æ÷£¨3¸ö¸øÍÓÂİÒÇ£¬3¸ö¸ø¼ÓËÙ¶È¼Æ£©
-// ====================================================================
-BiquadFilter_t gyro_filter[3];
-BiquadFilter_t accel_filter[3];
-
-/*********************************************************************/
-/*                       Function Declarations                       */
-/*********************************************************************/
-static void init_bmi08(struct bmi08_dev *bmi08dev);
-static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev);
-static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width);
-static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width);
-
-// ¿ìËÙ·´Æ½·½¸ù
-float InvSqrt(float x) {
-    float halfx = 0.5f * x;
-    float y = x;
-    long i = *(long*)&y;
-    i = 0x5f3759df - (i>>1);
-    y = *(float*)&i;
-    y = y * (1.5f - (halfx * y * y));
-    y = y * (1.5f - (halfx * y * y));
-    return y;
+static float InvSqrt(float x)
+{
+    /* Keep the two original Newton steps without aliasing float through long*. */
+    uint32_t bits;
+    float y;
+    memcpy(&bits, &x, sizeof(bits));
+    bits = 0x5f3759dfU - (bits >> 1);
+    memcpy(&y, &bits, sizeof(y));
+    const float halfx = 0.5f * x;
+    y = y * (1.5f - halfx * y * y);
+    return y * (1.5f - halfx * y * y);
 }
 
-void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, float az) {
+static void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, float az,
+                                  float deltat)
+{
     float recipNorm;
     float s0, s1, s2, s3;
     float qDot1, qDot2, qDot3, qDot4;
-    float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2 ,_8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
+    float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2, _8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
 
-    // ÍÓÂİÒÇ»ı·ÖµÄÊ±¼ä²½³¤
-    float deltat = 1.0f / SAMPLE_FREQ;
-
-    // ËÄÔªÊıµ¼Êı (À´×ÔÍÓÂİÒÇ)
+    // å››å…ƒæ•°å¯¼æ•° (æ¥è‡ªé™€èºä»ª)
     qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
     qDot2 = 0.5f * (q0 * gx + q2 * gz - q3 * gy);
     qDot3 = 0.5f * (q0 * gy - q1 * gz + q3 * gx);
     qDot4 = 0.5f * (q0 * gz + q1 * gy - q2 * gx);
 
-    // ½öÔÚ¼ÓËÙ¶ÈÓĞĞ§Ê±²Å½øĞĞĞŞÕı (·ÀÖ¹³ıÒÔ0)
-    if(!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
-        // ¹éÒ»»¯¼ÓËÙ¶È¼Æ¶ÁÊı
+    // ä»…åœ¨åŠ é€Ÿåº¦æœ‰æ•ˆæ—¶æ‰è¿›è¡Œä¿®æ­£ (é˜²æ­¢é™¤ä»¥0)
+    if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
+        // å½’ä¸€åŒ–åŠ é€Ÿåº¦è®¡è¯»æ•°
         recipNorm = InvSqrt(ax * ax + ay * ay + az * az);
         ax *= recipNorm;
         ay *= recipNorm;
-        az *= recipNorm;   
+        az *= recipNorm;
 
-        // ¸¨Öú±äÁ¿
+        // è¾…åŠ©å˜é‡
         _2q0 = 2.0f * q0;
         _2q1 = 2.0f * q1;
         _2q2 = 2.0f * q2;
@@ -129,33 +94,35 @@ void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, flo
         q2q2 = q2 * q2;
         q3q3 = q3 * q3;
 
-        // Ìİ¶ÈÏÂ½µËã·¨ (Ä¿±êº¯Êı)£¬»ùÓÚÖØÁ¦ÏòÁ¿ [0, 0, 1]
+        // æ¢¯åº¦ä¸‹é™ç®—æ³• (ç›®æ ‡å‡½æ•°)ï¼ŒåŸºäºé‡åŠ›å‘é‡ [0, 0, 1]
         s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-        s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-        s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
+        s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 +
+             _4q1 * az;
+        s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 +
+             _4q2 * az;
         s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-        
-        // ¹éÒ»»¯Ìİ¶È
+
+        // å½’ä¸€åŒ–æ¢¯åº¦
         recipNorm = InvSqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
         s0 *= recipNorm;
         s1 *= recipNorm;
         s2 *= recipNorm;
         s3 *= recipNorm;
 
-        // Ó¦ÓÃĞŞÕı (ÓÃÌİ¶È¼õÈ¥ÍÓÂİÒÇÆ¯ÒÆ)
+        // åº”ç”¨ä¿®æ­£ (ç”¨æ¢¯åº¦å‡å»é™€èºä»ªæ¼‚ç§»)
         qDot1 -= beta * s0;
         qDot2 -= beta * s1;
         qDot3 -= beta * s2;
         qDot4 -= beta * s3;
     }
 
-    // »ı·ÖËÄÔªÊıµ¼Êı
+    // ç§¯åˆ†å››å…ƒæ•°å¯¼æ•°
     q0 += qDot1 * deltat;
     q1 += qDot2 * deltat;
     q2 += qDot3 * deltat;
     q3 += qDot4 * deltat;
 
-    // ¹éÒ»»¯ËÄÔªÊı
+    // å½’ä¸€åŒ–å››å…ƒæ•°
     recipNorm = InvSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
     q0 *= recipNorm;
     q1 *= recipNorm;
@@ -163,1387 +130,248 @@ void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, flo
     q3 *= recipNorm;
 }
 
-void attitude_update_madgwick(float* INS_gyro, float* INS_accel)
+static void update_euler(void)
 {
-    float gx_algo_rad = -INS_gyro[2] * (M_PI / 180.0f); // Algo X = User Y
-    float gy_algo_rad = -INS_gyro[0] * (M_PI / 180.0f); // Algo Y = -User X
-    float gz_algo_rad = INS_gyro[1] * (M_PI / 180.0f);  // Algo Z = User Z
-
-    float ax_algo = INS_accel[0]; // Algo X = User Y
-    float ay_algo = INS_accel[1]; // Algo Y = -User X
-    float az_algo = INS_accel[2]; // Algo Z = User Z
-
-    MadgwickAHRSupdateIMU(gx_algo_rad, gy_algo_rad, gz_algo_rad, 
-                          ax_algo, ay_algo, az_algo);
-
-    // Roll (ºá¹ö½Ç£¬ÈÆ X ÖáĞı×ª)
+    // Roll (æ¨ªæ»šè§’ï¼Œç»• X è½´æ—‹è½¬)
     float sinr_cosp = 2.0f * (q0 * q1 + q2 * q3);
     float cosr_cosp = 1.0f - 2.0f * (q1 * q1 + q2 * q2);
-    g_roll = atan2f(sinr_cosp, cosr_cosp) * (180.0f / M_PI);
+    g_roll = atan2f(sinr_cosp, cosr_cosp) * (180.0f / INS_PI_F);
 
-    // Pitch (¸©Ñö½Ç£¬ÈÆ Y ÖáĞı×ª)
+    // Pitch (ä¿¯ä»°è§’ï¼Œç»• Y è½´æ—‹è½¬)
     float sinp = 2.0f * (q0 * q2 - q3 * q1);
     if (fabsf(sinp) >= 1.0f) {
-        // Ê¹ÓÃ copysign ´¦Àí 90 ¶ÈËÀËøÇé¿ö
-        g_pitch = copysignf(M_PI / 2.0f, sinp) * (180.0f / M_PI);
+        // ä½¿ç”¨ copysign å¤„ç† 90 åº¦æ­»é”æƒ…å†µ
+        g_pitch = copysignf(INS_PI_F / 2.0f, sinp) * (180.0f / INS_PI_F);
     } else {
-        g_pitch = asinf(sinp) * (180.0f / M_PI);
+        g_pitch = asinf(sinp) * (180.0f / INS_PI_F);
     }
 
-    // Yaw (Æ«º½½Ç£¬ÈÆ Z ÖáĞı×ª)
+    // Yaw (åèˆªè§’ï¼Œç»• Z è½´æ—‹è½¬)
     float siny_cosp = 2.0f * (q0 * q3 + q1 * q2);
     float cosy_cosp = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-    g_yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / M_PI);
+    g_yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / INS_PI_F);
 }
 
-const IMU_data_t* get_imu_data_point(void)
+/* This correction belongs to the original BMI088 and its stored calibration. */
+static void compensate_bmi_yaw(uint32_t now)
 {
-    return &imu_data;
-}
-
-/*********************************************************************/
-/*                           Functions                               */
-/*********************************************************************/
-
-static void init_bmi08(struct bmi08_dev *bmi08dev)
-{
-    int8_t rslt;
-
-    /* Initialize bmi08 sensors (accel & gyro) */ // ¶ÁÈ¡¼ÓËÙ¶È¼ÆºÍÍÓÂİÒÇµÄĞ¾Æ¬id
-    if (bmi088_mma_init(bmi08dev) == BMI08_OK && bmi08g_init(bmi08dev) == BMI08_OK)
-    {
-        /* Reset the accelerometer */
-        rslt = bmi08a_soft_reset(bmi08dev);
-    }
-    else
-    {
+    if (INS_BMI_YAW_STEP_DEG == 0.0f || imu_get_type() != IMU_TYPE_BMI088 || IMU_CALIB_BMI088_ON_BOOT ||
+        (uint32_t)(now - last_comp_ms) < 115U) {
         return;
     }
-    
-    if (rslt == BMI08_OK)
-    {
-        /* Set accel power mode */
-        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-        rslt = bmi08a_set_power_mode(bmi08dev);
-    }
-
-    if (rslt == BMI08_OK)
-    {
-        bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-        rslt = bmi08g_set_power_mode(bmi08dev);
-    }
-
-    if (rslt == BMI08_OK)
-    {
-        bmi08dev->accel_cfg.odr = BMI08_ACCEL_ODR_800_HZ;//100
-        bmi08dev->accel_cfg.range = BMI088_MM_ACCEL_RANGE_6G;
-
-        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-        bmi08dev->accel_cfg.bw = BMI08_ACCEL_BW_NORMAL; /* Bandwidth and OSR are same */
-
-        rslt = bmi08a_set_power_mode(bmi08dev);
-
-        if (rslt == BMI08_OK)
-        {
-            rslt = bmi088_mma_set_meas_conf(bmi08dev);
-            bmi08_check_rslt("bmi088_mma_set_meas_conf", rslt);
-
-            bmi08dev->gyro_cfg.odr = BMI08_GYRO_BW_116_ODR_1000_HZ;//32/100
-            bmi08dev->gyro_cfg.range = BMI08_GYRO_RANGE_1000_DPS;//1000
-            bmi08dev->gyro_cfg.bw = BMI08_GYRO_BW_32_ODR_100_HZ;//32/100
-            bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-
-            rslt = bmi08g_set_power_mode(bmi08dev);
-
-            if (rslt == BMI08_OK)
-            {
-                rslt = bmi08g_set_meas_conf(bmi08dev);
-                bmi08_check_rslt("bmi08g_set_meas_conf", rslt);
-            }
-        }
-    }
+    last_comp_ms = now;
+    const float half = INS_BMI_YAW_STEP_DEG * (INS_PI_F / 180.0f) * 0.5f;
+    const float w = cosf(half), z = sinf(half);
+    float t0 = w * q0 - z * q3;
+    float t1 = w * q1 - z * q2;
+    float t2 = w * q2 + z * q1;
+    float t3 = w * q3 + z * q0;
+    float norm = InvSqrt(t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3);
+    q0 = t0 * norm;
+    q1 = t1 * norm;
+    q2 = t2 * norm;
+    q3 = t3 * norm;
 }
 
-static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev)
+static void ins_filter_init(float sample_hz)
 {
-    int8_t rslt;
-    struct bmi08_accel_int_channel_cfg accel_int_config;
-    struct bmi08_gyro_int_channel_cfg gyro_int_config;
-
-    /* Configure the Interrupt configurations for accel */
-    accel_int_config.int_channel = BMI08_INT_CHANNEL_1;
-    accel_int_config.int_type = BMI08_ACCEL_INT_DATA_RDY;
-    accel_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-    accel_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-    accel_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-
-    /* Set the interrupt configuration */
-    rslt = bmi088_mma_set_int_config(&accel_int_config, BMI088_MM_ACCEL_DATA_RDY_INT, bmi08dev);
-
-    if (rslt == BMI08_OK)
-    {
-        /* Configure the Interrupt configurations for gyro */
-        gyro_int_config.int_channel = BMI08_INT_CHANNEL_3;
-        gyro_int_config.int_type = BMI08_GYRO_INT_DATA_RDY;
-        gyro_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-        gyro_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-        gyro_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-
-        rslt = bmi08g_set_int_config(&gyro_int_config, bmi08dev);
-    }
-
-    if (rslt != BMI08_OK)
-    {
-        return;
+    nominal_dt = 1.0f / sample_hz;
+    have_previous = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        BiquadFilter_Setup(&gyro_filter[i], sample_hz, 10.0f);
+        BiquadFilter_Setup(&accel_filter[i], sample_hz, 10.0f);
     }
 }
 
-static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width)
+static void invalidate_attitude(void)
 {
-    double power = 2;
-    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-    return (GRAVITY_EARTH * val * g_range) / half_scale;
+    imu_learning_interrupt();
+    taskENTER_CRITICAL();
+    imu_data.IMU_init_flag = false;
+    flow_attitude.valid = false;
+    taskEXIT_CRITICAL();
 }
 
-static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width)
+const IMU_data_t *get_imu_data_point(void) { return &imu_data; }
+
+bool ins_get_snapshot(IMU_data_t *out)
 {
-    double power = 2;
-    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-    return (dps / (half_scale)) * (val);
+    if (out == NULL)
+        return false;
+    taskENTER_CRITICAL();
+    *out = imu_data;
+    taskEXIT_CRITICAL();
+    return out->IMU_init_flag;
 }
-
-void IMU_data_init(IMU_data_t *imu_data_init)
-{
-    //³õÊ¼»¯×ËÌ¬½âËãÏà¹Ø±äÁ¿
-    memset(imu_data_init->accel_offset, 0, sizeof(imu_data_init->accel_offset));
-    memset(imu_data_init->gyro_offset, 0, sizeof(imu_data_init->gyro_offset));
-    memset(imu_data_init->INS_gyro, 0, sizeof(imu_data_init->INS_gyro));
-    memset(imu_data_init->INS_accel, 0, sizeof(imu_data_init->INS_accel));
-    memset(imu_data_init->INS_angle_gyro, 0, sizeof(imu_data_init->INS_angle_gyro));
-    memset(imu_data_init->INS_angle_accel, 0, sizeof(imu_data_init->INS_angle_accel));
-    imu_data_init->alpha = 0.98f;
-    imu_data_init->IMU_init_flag = false;
-}
-
-void offset_input(IMU_data_t *imu_data_offset)
-{  
-    //ÕâÀïĞ´ÈëµÄÊÇĞ£×¼Ö®ºóµÄÁãÆ®
-    imu_data_offset->accel_offset[0] = 62; //-182//-301
-    imu_data_offset->accel_offset[1] = -53;  //-207
-    imu_data_offset->accel_offset[2] = -11;//20;   //-59
-    
-    imu_data_offset->gyro_offset[0] = 9.29; //5.0f;  //10.76
-    imu_data_offset->gyro_offset[1] = -5.93f; //3.83
-    imu_data_offset->gyro_offset[2] = 3.67;//-0.8f; //1.47
-}
-
-void autooffset(IMU_data_t *imu_data_cail)
-{
-    //½øĞĞĞ£×¼£¬ÍÓÂİÒÇÓÃÔ­Ê¼Êı¾İÈ¥ÁãÆ®£¬¼ÓËÙ¶È¼Æ¼õÈ¥5461.3£¬Õâ¸öÖµ¸ù¾İ´ø¿íºÍÁ¿³Ì¼ÆËãµÃ³ö£¬¸Ä±ä²ÎÊıÊ±ĞèÒª¸Ä±äÕâ¸öÖµ
-    //Ğ£×¼Ê±£¬È·±£IMUµÄz·½ÏòÊúÖ±ÏòÏÂ
-    for(int i = 0; i < 1000; i++)
-    {
-        bmi088_mma_get_data(&bmi08_accel_offset, &bmi08);
-        bmi08g_get_data(&bmi08_gyro_offset, &bmi08);
-        imu_data_cail->accel_offset[0] += bmi08_accel_offset.x;
-        imu_data_cail->accel_offset[1] += bmi08_accel_offset.y;
-        imu_data_cail->accel_offset[2] += bmi08_accel_offset.z;
-        imu_data_cail->gyro_offset[0] += bmi08_gyro_offset.x;
-        imu_data_cail->gyro_offset[1] += bmi08_gyro_offset.y;
-        imu_data_cail->gyro_offset[2] += bmi08_gyro_offset.z;
-        HAL_Delay(10);
-    }
-		imu_data_cail->accel_offset[0] /= 1000;
-		imu_data_cail->accel_offset[1] /= 1000;
-		imu_data_cail->accel_offset[2] /= 1000;
-		imu_data_cail->gyro_offset[0] /= 1000;
-		imu_data_cail->gyro_offset[1] /= 1000;
-		imu_data_cail->gyro_offset[2] /= 1000;
-		imu_data_cail->accel_offset[2] -= 5461.3f; //ÕâÀïĞèÒª¼õÈ¥Ò»¸öÖØÁ¦¼ÓËÙ¶È
-}
-
-static FlowAttitude_t flow_attitude;
 
 bool ins_get_flow_attitude(FlowAttitude_t *out)
 {
+    if (out == NULL)
+        return false;
     taskENTER_CRITICAL();
     *out = flow_attitude;
     taskEXIT_CRITICAL();
     return out->valid;
 }
 
-void INS_task(void const *pvParameters)
-{   
-    vTaskDelay(1000);
-    bmi08_interface_init(&bmi08, BMI08_SPI_INTF); //³õÊ¼»¯bmi088ÎªspiÄ£Ê½£¬Í¬Ê±Ìá¹©stm32µÄspiºÍdelay²Ù×÷µÄapi
-    init_bmi08(&bmi08);
-    SPL06_Init(&spl06_inst, &hi2c2);
-    IMU_data_init(&imu_data);
-    //autooffset(&imu_data); //Ğ£×¼º¯Êı
-    offset_input(&imu_data); //Èç¹ûĞÂ°å×ÓĞèÒªĞ£×¼ÕâÀïÒªÓÃĞ£×¼º¯Êı£¬²»Ê¹ÓÃÕâ¸öº¯Êı
-    
-    uint8_t baro_divider = 0;  
-
-    // ====================================================================
-    // ÈÎÎñÆô¶¯Ç°£¬ÅäÖÃËùÓĞµÄ¶ş½×ÂË²¨Æ÷
-    // ²ÎÊı1£ºÂË²¨Æ÷¾ä±ú | ²ÎÊı2£º²ÉÑùÂÊ1000Hz | ²ÎÊı3£º½ØÖ¹ÆµÂÊ10hz
-    // ====================================================================
-    float filter_cutoff = 10.0f; // ÆËÒíÆµÂÊÊÇ20Hz£¬½ØÖ¹ÉèÎª10Hz
-    
-    BiquadFilter_Setup(&gyro_filter[0], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ X
-    BiquadFilter_Setup(&gyro_filter[1], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ Y
-    BiquadFilter_Setup(&gyro_filter[2], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ Z
-    
-    BiquadFilter_Setup(&accel_filter[0], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ X
-    BiquadFilter_Setup(&accel_filter[1], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ Y
-    BiquadFilter_Setup(&accel_filter[2], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ Z
-    
-    while (1)
-    {
-        // ÆøÑ¹¼Æ¶ÁÈ¡·ÖÆµ (Ã¿20´ÎÖ´ĞĞÒ»´Î)
-        baro_divider++;
-        if (baro_divider >= 20) {
-            baro_divider = 0;
-
-            if (spl06_inst.data_ready) {
-                SPL06_Process_Data(&spl06_inst);
-            }
-            SPL06_Start_Read_DMA(&spl06_inst);
-        }
-
-        // ======================= 1. ¶ÁÈ¡²¢´¦Àí¼ÓËÙ¶È¼ÆÊı¾İ =======================
-        rslt = bmi088_mma_get_data(&bmi08_accel, &bmi08);
-        bool accel_ok = (rslt == BMI08_OK);
-        bmi08_check_rslt("bmi088_mma_get_data", rslt);
-        
-        // ¼ÇÂ¼Ô­Ê¼Öµ
-        imu_data.bmi08_accel_raw.x = bmi08_accel.x;
-        imu_data.bmi08_accel_raw.y = bmi08_accel.y;
-        imu_data.bmi08_accel_raw.z = bmi08_accel.z;
-        
-        // ¼ÆËãÎïÀíÁ¿ (ÏÈ¼õÈ¥ÁãÆ®£¬ÔÙ×ª»»µ¥Î»)
-        float raw_ax = lsb_to_mps2(bmi08_accel.x - imu_data.accel_offset[0], 6.0f, 16);
-        float raw_ay = lsb_to_mps2(bmi08_accel.y - imu_data.accel_offset[1], 6.0f, 16);
-        float raw_az = lsb_to_mps2(bmi08_accel.z - imu_data.accel_offset[2], 6.0f, 16);
-
-        // Ó¦ÓÃÂË²¨Æ÷ 
-        INS_accel[0] = BiquadFilter_Apply(&accel_filter[0], raw_ax);
-        INS_accel[1] = BiquadFilter_Apply(&accel_filter[1], raw_ay);
-        INS_accel[2] = BiquadFilter_Apply(&accel_filter[2], raw_az);
-        
-        // ´æÈë½á¹¹Ìå
- 
-        imu_data.INS_accel[0] = INS_accel[0];
-        imu_data.INS_accel[1] = INS_accel[1];
-        imu_data.INS_accel[2] = INS_accel[2];
-
-        // ======================= 2. ¶ÁÈ¡²¢´¦ÀíÍÓÂİÒÇÊı¾İ =======================
-        rslt = bmi08g_get_data(&bmi08_gyro, &bmi08);
-        bmi08_check_rslt("bmi08g_get_data", rslt);
-        
-        // ¼ÇÂ¼Ô­Ê¼Öµ
-        imu_data.bmi08_gyro_raw.x = bmi08_gyro.x;
-        imu_data.bmi08_gyro_raw.y = bmi08_gyro.y;
-        imu_data.bmi08_gyro_raw.z = bmi08_gyro.z;
-        
-        // ¼ÆËãÎïÀíÁ¿ (ÏÈ¼õÈ¥ÁãÆ®£¬ÔÙ×ª»»µ¥Î»)
-        float raw_gx = lsb_to_dps((int16_t)(bmi08_gyro.x - imu_data.gyro_offset[0]), 1000.0f, 16);
-        float raw_gy = lsb_to_dps((int16_t)(bmi08_gyro.y - imu_data.gyro_offset[1]), 1000.0f, 16);
-        float raw_gz = lsb_to_dps((int16_t)(bmi08_gyro.z - imu_data.gyro_offset[2]), 1000.0f, 16);
-
-        // Ó¦ÓÃÂË²¨Æ÷ 
-        INS_gyro[0] = BiquadFilter_Apply(&gyro_filter[0], raw_gx);
-        INS_gyro[1] = BiquadFilter_Apply(&gyro_filter[1], raw_gy);
-        INS_gyro[2] = BiquadFilter_Apply(&gyro_filter[2], raw_gz);
-        
-        // ´æÈë½á¹¹Ìå
-        imu_data.INS_gyro[0] = INS_gyro[0];
-        imu_data.INS_gyro[1] = INS_gyro[1];
-        imu_data.INS_gyro[2] = INS_gyro[2];
-
-        // ======================= 3. ×ËÌ¬¸üĞÂ =======================
-        // ´ËÊ±´«ÈëµÄ INS_gyro ºÍ INS_accel ÒÑ¾­ÊÇÂË²¨ºóµÄÊı¾İÁË
-        attitude_update_madgwick(INS_gyro, INS_accel);
-        
-        
-		
-		// ========== Æ«º½Æ¯ÒÆ¾«È·²¹³¥£¨Ã¿¸ô 0.095 Ãë¼Ó 0.05¡ã£©==========
-        static uint32_t last_comp_time = 0;
-        uint32_t now = HAL_GetTick();  // »ò xTaskGetTickCount()
-        if ((now - last_comp_time) >= 115) {
-            last_comp_time = now;
-
-            // ½«²¹³¥½Ç¶È×ª»»ÎªÔöÁ¿ËÄÔªÊı£¨ÈÆµ¼º½Ïµ Z Öá£©
-            float delta_yaw_rad = 0.005f * (M_PI / 180.0f);
-            float dq0 = cosf(delta_yaw_rad / 2.0f);
-            float dq3 = sinf(delta_yaw_rad / 2.0f);  // Ê¸Á¿²¿·ÖÖ»ÓĞ Z ·ÖÁ¿
-
-            // ×ó³ËÔöÁ¿ËÄÔªÊı£º q_new = dq * q_old
-            float t0 = dq0 * q0 - dq3 * q3;
-            float t1 = dq0 * q1 - dq3 * q2;
-            float t2 = dq0 * q2 + dq3 * q1;
-            float t3 = dq3 * q0 + dq0 * q3;
-            q0 = t0; q1 = t1; q2 = t2; q3 = t3;
-
-            // ¹éÒ»»¯ËÄÔªÊı£¨±ØĞë£¡£©
-            float norm = InvSqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3);
-            q0 *= norm; q1 *= norm; q2 *= norm; q3 *= norm;
-
-            // ÓÃĞŞÕıºóµÄËÄÔªÊıÖØĞÂ¼ÆËãÅ·À­½Ç£¬ÕâÑùºóĞø´òÓ¡ / Ê¹ÓÃµÄ½Ç¶È²ÅÊÇÕıÈ·µÄ
-            // ×¢Òâ£ºÕâÀïÖØĞÂ¼ÆËã roll, pitch, yaw£¬¸²¸ÇÔ­À´µÄ g_roll, g_pitch, g_yaw
-            // ÄãÒ²¿ÉÒÔÖ±½ÓÊ¹ÓÃºóÃæµÄÍ³Ò»¸³Öµ£¬µ«ÕâÀïÌáÇ°¼ÆËãÒ»ÏÂÈ·±£ g_yaw ±»¸üĞÂ
-
-            // Roll
-            float sinr_cosp = 2.0f * (q0 * q1 + q2 * q3);
-            float cosr_cosp = 1.0f - 2.0f * (q1 * q1 + q2 * q2);
-            g_roll = atan2f(sinr_cosp, cosr_cosp) * (180.0f / M_PI);
-            // Pitch
-            float sinp = 2.0f * (q0 * q2 - q3 * q1);
-            if (fabsf(sinp) >= 1.0f)
-                g_pitch = copysignf(90.0f, sinp);
-            else
-                g_pitch = asinf(sinp) * (180.0f / M_PI);
-            // Yaw
-            float siny_cosp = 2.0f * (q0 * q3 + q1 * q2);
-            float cosy_cosp = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-            g_yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / M_PI);
-        }
-		// ±£´æ½âËã³öµÄÅ·À­½Ç
-        imu_data.INS_angle[0] = - g_yaw;
-        imu_data.INS_angle[1] = g_pitch- 1.1f;
-        imu_data.INS_angle[2] = g_roll - 2.1f;
-
-        /* ÑØÓÃ×ËÌ¬½âËãµÄ»úÌåÖáÓ³Éä£¬ºá¹ö¡¢¸©Ñö½ÇÓÉ¶È×ªÎª rad£¬½ÇËÙ¶ÈÓÉ¶È/s ×ªÎª rad/s¡£ */
-        FlowAttitude_t sample = {
-            .roll_rad = imu_data.INS_angle[2] * (float)DEG_TO_RAD,
-            .pitch_rad = imu_data.INS_angle[1] * (float)DEG_TO_RAD,
-            .gyro_rads = {-INS_gyro[2] * (float)DEG_TO_RAD, -INS_gyro[0] * (float)DEG_TO_RAD,
-                          INS_gyro[1] * (float)DEG_TO_RAD},
-            .quat = {q0, q1, q2, q3},
-            .update_ms = HAL_GetTick(),
-            .valid = accel_ok && rslt == BMI08_OK
-        };
-        taskENTER_CRITICAL();
-        flow_attitude = sample;
-        taskEXIT_CRITICAL();
-		
-
-        vTaskDelay(1);
+/* ImuData is in SI body axes. The existing PID/ADRC loops index the original
+ * gyro layout in deg/s. Madgwick and the optical flow model use (-Z,-X,+Y)
+ * from that layout, not the unmodified ImuData gyro. */
+static bool ins_process_sample(const ImuData *sample)
+{
+    uint32_t delta_us = sample->timestamp - previous_us;
+    const uint32_t age_us = (uint32_t)bsp_time_us() - sample->timestamp;
+    if (have_previous && delta_us == 0U) {
+        if (age_us > INS_MAX_INTEGRATION_GAP_US)
+            imu_learning_interrupt();
+        return false;
     }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!isfinite(sample->accel[i]) || !isfinite(sample->gyro[i])) {
+            invalidate_attitude();
+            return false;
+        }
+    }
+    /* Integrate one nominal interval when the sensor resumes after a long gap. */
+    float dt = nominal_dt;
+    uint32_t learning_interval_us = 0U;
+    if (have_previous && delta_us <= INS_MAX_INTEGRATION_GAP_US) {
+        dt = delta_us * 1.0e-6f;
+        if (age_us <= INS_MAX_INTEGRATION_GAP_US)
+            learning_interval_us = delta_us;
+    }
+    previous_us = sample->timestamp;
+    have_previous = true;
+    const uint32_t now = HAL_GetTick();
+    const float accel[3] = {-sample->accel[0], -sample->accel[1], sample->accel[2]};
+    const float previous_quat[4] = {q0, q1, q2, q3};
+    float body_dps[3];
+    for (unsigned i = 0; i < 3; ++i)
+        body_dps[i] = sample->gyro[i] * (180.0f / INS_PI_F);
+    imu_learning_correct(body_dps, accel, previous_quat, learning_interval_us);
+    const float gyro_dps[3] = {body_dps[1], body_dps[2], body_dps[0]};
+    IMU_data_t next = {0};
+    next.alpha = 0.98f;
+    /* Retain the old BMI088 debug fields, including the Bosch (Z,X,-Y) layout.
+     * PID inputs use calibrated SI readings above, never these raw counts. */
+    if (imu_get_type() == IMU_TYPE_BMI088) {
+        next.bmi08_accel_raw.x = sample->raw_accel[2];
+        next.bmi08_accel_raw.y = sample->raw_accel[0];
+        next.bmi08_accel_raw.z = (int16_t)-sample->raw_accel[1];
+        next.bmi08_gyro_raw.x = sample->raw_gyro[0];
+        next.bmi08_gyro_raw.y = sample->raw_gyro[1];
+        next.bmi08_gyro_raw.z = sample->raw_gyro[2];
+        const float counts_per_accel = 32768.0f / (9.80665f * 6.0f);
+        const float counts_per_gyro = 32768.0f / (1000.0f * (INS_PI_F / 180.0f));
+        next.accel_offset[0] = g_imu_bias.accel[2] * counts_per_accel;
+        next.accel_offset[1] = -g_imu_bias.accel[0] * counts_per_accel;
+        next.accel_offset[2] = -g_imu_bias.accel[1] * counts_per_accel;
+        next.gyro_offset[0] = g_imu_bias.gyro[0] * counts_per_gyro;
+        next.gyro_offset[1] = -g_imu_bias.gyro[1] * counts_per_gyro;
+        next.gyro_offset[2] = -g_imu_bias.gyro[2] * counts_per_gyro;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        next.INS_gyro[i] = BiquadFilter_Apply(&gyro_filter[i], gyro_dps[i]);
+        next.INS_accel[i] = BiquadFilter_Apply(&accel_filter[i], accel[i]);
+    }
+
+    const float to_rad = INS_PI_F / 180.0f;
+    const float gx = -next.INS_gyro[2] * to_rad;
+    const float gy = -next.INS_gyro[0] * to_rad;
+    const float gz = next.INS_gyro[1] * to_rad;
+    MadgwickAHRSupdateIMU(gx, gy, gz, next.INS_accel[0], next.INS_accel[1], next.INS_accel[2], dt);
+    compensate_bmi_yaw(now);
+    update_euler();
+    if (!isfinite(g_roll) || !isfinite(g_pitch) || !isfinite(g_yaw)) {
+        invalidate_attitude();
+        return false;
+    }
+
+    next.INS_angle[0] = -g_yaw;
+    next.INS_angle[1] = g_pitch - g_hover_pitch_zero_deg;
+    next.INS_angle[2] = g_roll - g_hover_roll_zero_deg;
+    next.INS_quat[0] = q0;
+    next.INS_quat[1] = q1;
+    next.INS_quat[2] = q2;
+    next.INS_quat[3] = q3;
+    next.sample_us = sample->timestamp;
+    next.update_ms = now - age_us / 1000U;
+    next.IMU_init_flag = true;
+    /* The hover reference is for control. Range projection uses sensor alignment. */
+    FlowAttitude_t flow = {.roll_rad = (g_roll - INS_ROLL_ALIGNMENT_DEG) * (float)DEG_TO_RAD,
+                           .pitch_rad = (g_pitch - INS_PITCH_ALIGNMENT_DEG) * (float)DEG_TO_RAD,
+                           .gyro_rads = {gx, gy, gz},
+                           .quat = {q0, q1, q2, q3},
+                           .update_ms = next.update_ms,
+                           .valid = true};
+    taskENTER_CRITICAL();
+    g_imu_live = *sample;
+    imu_data = next;
+    flow_attitude = flow;
+    ++g_imu_loop_count;
+    taskEXIT_CRITICAL();
+    return true;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-//   /**
-//  ********************************************************
-//  * @file       INS_TASK.c/h
-//  * @brief      IMUÊı¾İ´¦ÀíÈÎÎñ.°åÔØÓĞÁ½¸öIMU£¬Ä¿Ç°ÅäÖÃµÄÊÇBMI088£¬SPI¶ÁÈ¡Êı¾İ
-//  *             Ö»×öÁËÊı¾İ½ÓÊÕ£¬Ã»ÓĞ×ËÌ¬½âËãºÍÈ¥ÁãÆ®
-//  *             Ä¿Ç°´úÂë´æÔÚÒ»Ğ©ÎÊÌâ£¬¼ÓËÙ¶È¼Æ½âËã½Ç¶ÈÒì³££¬µ«ÍÓÂİÒÇÕı³££¬Ê¹ÓÃ½Ç¶ÈÊ±Ê¹ÓÃ
-//  *             INS_angle_gyro[2]Õâ¸öÊı×éÀïµÄ×ËÌ¬£¬ÒòÎªÃ»ÓĞ¼ÓËÙ¶È¼Æ¸¨ÖúĞ£×¼£¬½Ç¶È»ı·Ö´ÓÆô¶¯×´Ì¬¿ªÊ¼
-//  *             ¹ØÓÚĞ£×¼£ºhttps://gitee.com/Enhe1988/flight-commander²Î¿¼Õâ¸ö´úÂëµÄreadme
-//  *             
-//	*             1.0.1°æ±¾¸üĞÂ£ºÕÒµ½ÁË¼ÓËÙ¶È¼Æ³öÎÊÌâµÄÔ­Òò£¬ÔÚÊı¾İ×ª»»Ê±¶ÔÖØÁ¦¼ÓËÙ¶È´¦ÀíÉÙÁËÁ½¸öÖáµ¼ÖÂÒì³£
-//	*             ĞŞ¸´ÁËÕâ¸öÎÊÌâ
-//  * @note       
-//  * @history
-//  *  Version    Date            Author          Modification
-//  *  V1.0.1     2025.10.16        ÕÅÕ×²©          1. done
-//  *
-//  @verbatim
-//  ==============================================================================
-
-//  ==============================================================================
-//  @endverbatim
-//  ********************************************************
-//  */
-//#include "INS_task.h"
-//#include "cmsis_os.h"
-//#include <math.h>
-//#include "bmi088_mm.h"
-//#include "common.h"
-//#include "string.h"
-//#include "main.h"
-//#include "pid.h"
-//#include "ahrs.h"
-//#include "spl06.h"  // ?????
-//#define GRAVITY_EARTH  (9.80665f)
-//struct bmi08_sensor_data bmi08_accel;
-//struct bmi08_sensor_data bmi08_gyro;
-//struct bmi08_sensor_data bmi08_accel_offset;//Ğ£×¼Ê¹ÓÃÊı¾İÊµÀı»¯
-//struct bmi08_sensor_data bmi08_gyro_offset;
-//    int8_t rslt;
-//struct bmi08_dev bmi08;
-//SPL06_t spl06_inst;   // ??????
-//extern I2C_HandleTypeDef hi2c2; // I2C??
-//IMU_data_t imu_data;//IMUÊı¾İ½á¹¹ÌåÊµÀı»¯
-//	float accgyroval[6];
-//	int test_speed=0;
-//	uint32_t current_time=0;
-//	 uint32_t prev_time =0;
-//	float dt =0;
-// float	timing_time =0.001;
-//static fp32 INS_gyro[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_accel[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_mag[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_quat[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-//fp32 INS_angle[3] = {0.0f, 0.0f, 0.0f};      //euler angle, unit rad.Å·À­½Ç µ¥Î» rad
-//fp32 angle[3] = {0.0f, 0.0f, 0.0f}; 
-//#define SAMPLE_FREQ 1000.0f
-//#define M_PI 3.14159265358979323846f
-//volatile float beta = 0.1f;
-//volatile float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-// float g_roll = 0.0f;  // ÎïÀíºá¹ö½Ç (ÈÆXÖá, ×ó)
-// float g_pitch = 0.0f; // ÎïÀí¸©Ñö½Ç (ÈÆYÖá, Ç°)
-// float g_yaw = 0.0f;   // ÎïÀíÆ«º½½Ç (ÈÆZÖá, ÏÂ) (!!! Õâ¸ö»áÆ¯ÒÆ !!!)
-///*********************************************************************/
-///*                       Function Declarations                       */
-///*********************************************************************/
-//// ¿ìËÙ·´Æ½·½¸ù
-//float InvSqrt(float x) {
-//    float halfx = 0.5f * x;
-//    float y = x;
-//    long i = *(long*)&y;
-//    i = 0x5f3759df - (i>>1);
-//    y = *(float*)&i;
-//    y = y * (1.5f - (halfx * y * y));
-//    y = y * (1.5f - (halfx * y * y));
-//    return y;
-//}
-//void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, float az) {
-//    float recipNorm;
-//    float s0, s1, s2, s3;
-//    float qDot1, qDot2, qDot3, qDot4;
-//    float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2 ,_8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
-
-//    // ÍÓÂİÒÇ»ı·ÖµÄÊ±¼ä²½³¤
-//    float deltat = 1.0f / SAMPLE_FREQ;
-
-//    // ËÄÔªÊıµ¼Êı (À´×ÔÍÓÂİÒÇ)
-//    qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
-//    qDot2 = 0.5f * (q0 * gx + q2 * gz - q3 * gy);
-//    qDot3 = 0.5f * (q0 * gy - q1 * gz + q3 * gx);
-//    qDot4 = 0.5f * (q0 * gz + q1 * gy - q2 * gx);
-
-//    // ½öÔÚ¼ÓËÙ¶ÈÓĞĞ§Ê±²Å½øĞĞĞŞÕı (·ÀÖ¹³ıÒÔ0)
-//    if(!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
-
-//        // ¹éÒ»»¯¼ÓËÙ¶È¼Æ¶ÁÊı
-//        recipNorm = InvSqrt(ax * ax + ay * ay + az * az);
-//        ax *= recipNorm;
-//        ay *= recipNorm;
-//        az *= recipNorm;   
-
-//        // ¸¨Öú±äÁ¿
-//        _2q0 = 2.0f * q0;
-//        _2q1 = 2.0f * q1;
-//        _2q2 = 2.0f * q2;
-//        _2q3 = 2.0f * q3;
-//        _4q0 = 4.0f * q0;
-//        _4q1 = 4.0f * q1;
-//        _4q2 = 4.0f * q2;
-//        _8q1 = 8.0f * q1;
-//        _8q2 = 8.0f * q2;
-//        q0q0 = q0 * q0;
-//        q1q1 = q1 * q1;
-//        q2q2 = q2 * q2;
-//        q3q3 = q3 * q3;
-
-//        // Ìİ¶ÈÏÂ½µËã·¨ (Ä¿±êº¯Êı)£¬»ùÓÚÖØÁ¦ÏòÁ¿ [0, 0, 1]
-//        s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-//        s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-//        s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
-//        s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-//        
-//        // ¹éÒ»»¯Ìİ¶È
-//        recipNorm = InvSqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
-//        s0 *= recipNorm;
-//        s1 *= recipNorm;
-//        s2 *= recipNorm;
-//        s3 *= recipNorm;
-
-//        // Ó¦ÓÃĞŞÕı (ÓÃÌİ¶È¼õÈ¥ÍÓÂİÒÇÆ¯ÒÆ)
-//        qDot1 -= beta * s0;
-//        qDot2 -= beta * s1;
-//        qDot3 -= beta * s2;
-//        qDot4 -= beta * s3;
-//    }
-
-//    // »ı·ÖËÄÔªÊıµ¼Êı
-//    q0 += qDot1 * deltat;
-//    q1 += qDot2 * deltat;
-//    q2 += qDot3 * deltat;
-//    q3 += qDot4 * deltat;
-
-//    // ¹éÒ»»¯ËÄÔªÊı
-//    recipNorm = InvSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-//    q0 *= recipNorm;
-//    q1 *= recipNorm;
-//    q2 *= recipNorm;
-//    q3 *= recipNorm;
-//}
-//void attitude_update_madgwick(float* INS_gyro, float* INS_accel)
-//{
-
-
-//   
-//    float gx_algo_rad = -INS_gyro[2] * (M_PI / 180.0f); // Algo X = User Y
-//    float gy_algo_rad = -INS_gyro[0] * (M_PI / 180.0f); // Algo Y = -User X
-//    float gz_algo_rad = INS_gyro[1] * (M_PI / 180.0f); // Algo Z = User Z
-
-// 
-//    float ax_algo = INS_accel[0]; // Algo X = User Y
-//    float ay_algo = INS_accel[1]; // Algo Y = -User X
-//    float az_algo = INS_accel[2]; // Algo Z = User Z
-
-//   
-//    MadgwickAHRSupdateIMU(gx_algo_rad, gy_algo_rad, gz_algo_rad, 
-//                          ax_algo, ay_algo, az_algo);
-
-//   
-
-//  
-//    // Roll (ºá¹ö½Ç£¬ÈÆ X ÖáĞı×ª)
-//    float sinr_cosp = 2.0f * (q0 * q1 + q2 * q3);
-//    float cosr_cosp = 1.0f - 2.0f * (q1 * q1 + q2 * q2);
-//    g_roll = atan2f(sinr_cosp, cosr_cosp) * (180.0f / M_PI);
-
-//    // Pitch (¸©Ñö½Ç£¬ÈÆ Y ÖáĞı×ª)
-//    float sinp = 2.0f * (q0 * q2 - q3 * q1);
-//    if (fabsf(sinp) >= 1.0f) {
-//        // Ê¹ÓÃ copysign ´¦Àí 90 ¶ÈËÀËøÇé¿ö
-//        g_pitch = copysignf(M_PI / 2.0f, sinp) * (180.0f / M_PI);
-//    } else {
-//        g_pitch = asinf(sinp) * (180.0f / M_PI);
-//    }
-
-//    // Yaw (Æ«º½½Ç£¬ÈÆ Z ÖáĞı×ª)
-//    float siny_cosp = 2.0f * (q0 * q3 + q1 * q2);
-//    float cosy_cosp = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-//    g_yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / M_PI);
-//}
-//const IMU_data_t*get_imu_data_point(void)
-//{
-//	return &imu_data;
-//}
-///*!
-// * @brief This internal API is used to initialize the bmi08 sensor
-// */
-//static void init_bmi08(struct bmi08_dev *bmi08dev);
-
-///*!
-// * @brief This internal API is used to configure accel and gyro data ready interrupts
-// */
-//static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev);
-
-///*!
-// *  @brief This function converts lsb to meter per second squared for 16 bit accelerometer at
-// *  range 2G, 4G, 8G or 16G.
-// *
-// *  @param[in] val       : LSB from each axis.
-// *  @param[in] g_range   : Gravity range.
-// *  @param[in] bit_width : Resolution for accel.
-// *
-// *  @return Value in Meter Per second squared.
-// */
-//static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width);
-
-///*!
-// *  @brief This function converts lsb to degree per second for 16 bit gyro at
-// *  range 125, 250, 500, 1000 or 2000dps.
-// *
-// *  @param[in] val       : LSB from each axis.
-// *  @param[in] dps       : Degree per second.
-// *  @param[in] bit_width : Resolution for gyro.
-// *
-// *  @return Value in Degree Per Second.
-// */
-//static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width);
-///*********************************************************************/
-///*                          Functions                                */
-///*********************************************************************/
-
-///*!
-// *  @brief This internal API is used to initializes the bmi08 sensor
-// *
-// *  @param[in] void
-// *
-// *  @return void
-// *
-// */
-//static void init_bmi08(struct bmi08_dev *bmi08dev)
-//{
-//    int8_t rslt;
-
-//    /* Initialize bmi08 sensors (accel & gyro) *///¶ÁÈ¡¼ÓËÙ¶È¼ÆºÍÍÓÂİÒÇµÄĞ¾Æ¬id
-//    if (bmi088_mma_init(bmi08dev) == BMI08_OK && bmi08g_init(bmi08dev) == BMI08_OK)
-//	
-//    {
-////        printf("BMI08 initialization success!\n");
-////        printf("Accel chip ID - 0x%x\n", bmi08dev->accel_chip_id);
-////        printf("Gyro chip ID - 0x%x\n", bmi08dev->gyro_chip_id);
-
-//        /* Reset the accelerometer */
-//        rslt = bmi08a_soft_reset(bmi08dev);
-//			  
-//    }
-//    else
-//    {
-//			
-////        printf("BMI08 initialization failure!\n");
-//        return;
-//    }
-//    
-//    if (rslt == BMI08_OK)
-//    {
-//        /* Set accel power mode */
-//        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-//        rslt = bmi08a_set_power_mode(bmi08dev);
-//    }
-
-//    if (rslt == BMI08_OK)
-//    {
-//        bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-//        rslt = bmi08g_set_power_mode(bmi08dev);
-//    }
-
-//    if (rslt == BMI08_OK)
-//    {
-//        bmi08dev->accel_cfg.odr = BMI08_ACCEL_ODR_800_HZ;//100
-//        bmi08dev->accel_cfg.range = BMI088_MM_ACCEL_RANGE_6G;
-
-//        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-//        bmi08dev->accel_cfg.bw = BMI08_ACCEL_BW_NORMAL; /* Bandwidth and OSR are same */
-
-//        rslt = bmi08a_set_power_mode(bmi08dev);
-
-//        if (rslt == BMI08_OK)
-//        {
-//            rslt = bmi088_mma_set_meas_conf(bmi08dev);
-//            bmi08_check_rslt("bmi088_mma_set_meas_conf", rslt);
-
-//            bmi08dev->gyro_cfg.odr = BMI08_GYRO_BW_116_ODR_1000_HZ;//32/100
-//            bmi08dev->gyro_cfg.range = BMI08_GYRO_RANGE_1000_DPS;//1000
-//            bmi08dev->gyro_cfg.bw = BMI08_GYRO_BW_32_ODR_100_HZ;//32/100
-//            bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-
-//            rslt = bmi08g_set_power_mode(bmi08dev);
-
-//            if (rslt == BMI08_OK)
-//            {
-//                rslt = bmi08g_set_meas_conf(bmi08dev);
-//                bmi08_check_rslt("bmi08g_set_meas_conf", rslt);
-//            }
-//        }
-//    }
-//}
-//static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev)
-//{
-//    int8_t rslt;
-//    struct bmi08_accel_int_channel_cfg accel_int_config;
-//    struct bmi08_gyro_int_channel_cfg gyro_int_config;
-
-//    /* Configure the Interrupt configurations for accel */
-//    accel_int_config.int_channel = BMI08_INT_CHANNEL_1;
-//    accel_int_config.int_type = BMI08_ACCEL_INT_DATA_RDY;
-//    accel_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-//    accel_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-//    accel_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-
-//    /* Set the interrupt configuration */
-//    rslt = bmi088_mma_set_int_config(&accel_int_config, BMI088_MM_ACCEL_DATA_RDY_INT, bmi08dev);
-
-//    if (rslt == BMI08_OK)
-//    {
-//        /* Configure the Interrupt configurations for gyro */
-//        gyro_int_config.int_channel = BMI08_INT_CHANNEL_3;
-//        gyro_int_config.int_type = BMI08_GYRO_INT_DATA_RDY;
-//        gyro_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-//        gyro_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-//        gyro_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-
-//        rslt = bmi08g_set_int_config(&gyro_int_config, bmi08dev);
-//    }
-
-//    if (rslt != BMI08_OK)
-//    {
-////        printf("Failure in interrupt configurations \n");
-//        return;
-//    }
-//}
-///*!
-// * @brief This function converts lsb to meter per second squared for 16 bit accelerometer at
-// * range 2G, 4G, 8G or 16G.
-// */
-//static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width)
-//{
-//    double power = 2;
-
-//    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-
-//    return (GRAVITY_EARTH * val * g_range) / half_scale;
-//}
-
-///*!
-// * @brief This function converts lsb to degree per second for 16 bit gyro at
-// * range 125, 250, 500, 1000 or 2000dps.
-// */
-//static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width)
-//{
-//    double power = 2;
-
-//    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-
-//    return (dps / (half_scale)) * (val);
-//}
-//void IMU_data_init(IMU_data_t *imu_data_init)
-//{
-//	//³õÊ¼»¯×ËÌ¬½âËãÏà¹Ø±äÁ¿
-//	memset(imu_data_init->accel_offset,0,sizeof(imu_data_init->accel_offset));
-//	memset(imu_data_init->gyro_offset,0,sizeof(imu_data_init->gyro_offset));
-//	memset(imu_data_init->INS_gyro,0,sizeof(imu_data_init->INS_gyro));
-//	memset(imu_data_init->INS_accel,0,sizeof(imu_data_init->INS_accel));
-//	memset(imu_data_init->accel_offset,0,sizeof(imu_data_init->accel_offset));
-//	memset(imu_data_init->INS_angle_gyro,0,sizeof(imu_data_init->INS_angle_gyro));
-//	memset(imu_data_init->INS_angle_accel,0,sizeof(imu_data_init->INS_angle_accel));
-//	imu_data_init->alpha=0.98;
-//	imu_data_init->IMU_init_flag=false;
-//}
-//void offset_input(IMU_data_t *imu_data_offset)
-//{  
-//	//ÕâÀïĞ´ÈëµÄÊÇĞ£×¼Ö®ºóµÄÁãÆ®
-//	imu_data_offset->accel_offset[0]=-182;//-301
-//	imu_data_offset->accel_offset[1]=418;//-207
-//	imu_data_offset->accel_offset[2]=20;//-59
-//	
-//	imu_data_offset->gyro_offset[0]=5.0;//10.76
-//	imu_data_offset->gyro_offset[1]=-0.1;//3.83
-//	imu_data_offset->gyro_offset[2]=-0.8;//1.47
-//}
-
-//void autooffset(IMU_data_t *imu_data_cail)
-//{
-//	//½øĞĞĞ£×¼£¬ÍÓÂİÒÇÓÃÔ­Ê¼Êı¾İÈ¥ÁãÆ®£¬¼ÓËÙ¶È¼Æ¼õÈ¥5461.3£¬Õâ¸öÖµ¸ù¾İ´ø¿íºÍÁ¿³Ì¼ÆËãµÃ³ö£¬¸Ä±ä²ÎÊıÊ±ĞèÒª¸Ä±äÕâ¸öÖµ
-//	//Ğ£×¼Ê±£¬È·±£IMUµÄz·½ÏòÊúÖ±ÏòÏÂ£¬
-//	for(int i=0;i<1000;i++)
-//	{
-//  bmi088_mma_get_data(&bmi08_accel_offset, &bmi08);
-//	bmi08g_get_data(&bmi08_gyro_offset, &bmi08);
-//	imu_data_cail->accel_offset[0]+=bmi08_accel_offset.x;
-//	imu_data_cail->accel_offset[1]+=bmi08_accel_offset.y;
-//	imu_data_cail->accel_offset[2]+=bmi08_accel_offset.z;
-//	imu_data_cail->gyro_offset[0]+=bmi08_gyro_offset.x;
-//	imu_data_cail->gyro_offset[1]+=bmi08_gyro_offset.y;
-//	imu_data_cail->gyro_offset[2]+=bmi08_gyro_offset.z;
-//	HAL_Delay(10);
-//	}
-//	imu_data_cail->accel_offset[0]/=1000;
-//	imu_data_cail->accel_offset[1]/=1000;
-//	imu_data_cail->accel_offset[2]/=1000;
-//	imu_data_cail->gyro_offset[0]/=1000;
-//	imu_data_cail->gyro_offset[1]/=1000;
-//	imu_data_cail->gyro_offset[2]/=1000;
-//	imu_data_cail->accel_offset[2]-=5461.3;//ÕâÀïĞèÒª¼õÈ¥Ò»¸öÖØÁ¦¼ÓËÙ¶È
-//}
-//void INS_task(void const *pvParameters)
-//{   
-//	  vTaskDelay(1000);
-//	  bmi08_interface_init(&bmi08, BMI08_SPI_INTF);//³õÊ¼»¯bmi088ÎªspiÄ£Ê½£¬Í¬Ê±Ìá¹©stm32µÄspiºÍdelay²Ù×÷µÄapi
-//	  init_bmi08(&bmi08);
-//		SPL06_Init(&spl06_inst, &hi2c2);
-//	  IMU_data_init(&imu_data);
-//	   //autooffset(&imu_data);//Ğ£×¼º¯Êı
-//	  offset_input(&imu_data);//Èç¹ûĞÂ°å×ÓĞèÒªĞ£×¼ÕâÀïÒªÓÃĞ£×¼º¯Êı£¬²»Ê¹ÓÃÕâ¸öº¯Êı
-//		uint8_t baro_divider = 0;  // ??:????????
-
-//	  while (1)
-//    {
-// // ??:?????(?20???????)
-//        baro_divider++;
-//        if (baro_divider >= 20) {
-//            baro_divider = 0;
-
-//            // [A] ???????? (???)
-//            if (spl06_inst.data_ready) {
-//                // ????????
-//                SPL06_Process_Data(&spl06_inst);
-
-//                // ?? spl06_inst.altitude ??????
-//                // ????????IMU????
-//                // imu_data.baro_alt = spl06_inst.altitude;
-//                // imu_data.baro_pressure = spl06_inst.pressure;
-//            }
-
-//            // [B] ????? DMA ??
-//            SPL06_Start_Read_DMA(&spl06_inst);
-//        }
-//			rslt = bmi088_mma_get_data(&bmi08_accel, &bmi08);
-//      bmi08_check_rslt("bmi088_mma_get_data", rslt);
-//			imu_data.bmi08_accel_raw.x=bmi08_accel.x;//¿½±´Ò»·İµ½×Ô¶¨Òå½á¹¹ÌåÀï
-//			imu_data.bmi08_accel_raw.y=bmi08_accel.y;
-//			imu_data.bmi08_accel_raw.z=bmi08_accel.z;
-//      INS_accel[0] = lsb_to_mps2(bmi08_accel.x-imu_data.accel_offset[0], (float)6, 16);
-//      INS_accel[1] = lsb_to_mps2(bmi08_accel.y-imu_data.accel_offset[1], (float)6, 16);
-//      INS_accel[2] = lsb_to_mps2(bmi08_accel.z-imu_data.accel_offset[2], (float)6, 16);
-//			imu_data.INS_accel[0]=lsb_to_mps2(bmi08_accel.x-imu_data.accel_offset[0], (float)6, 16);
-//			imu_data.INS_accel[1]=lsb_to_mps2(bmi08_accel.y-imu_data.accel_offset[1], (float)6, 16);
-//			imu_data.INS_accel[2]=lsb_to_mps2(bmi08_accel.z-imu_data.accel_offset[2], (float)6, 16);
-//      rslt = bmi08g_get_data(&bmi08_gyro, &bmi08);
-//      bmi08_check_rslt("bmi08g_get_data", rslt);
-//			imu_data.bmi08_gyro_raw.x=bmi08_gyro.x;//¿½±´Ò»·İµ½×Ô¶¨Òå½á¹¹ÌåÀï
-//			imu_data.bmi08_gyro_raw.y=bmi08_gyro.y;
-//			imu_data.bmi08_gyro_raw.z=bmi08_gyro.z;
-//      INS_gyro[0] = lsb_to_dps((int16_t)(bmi08_gyro.x-imu_data.gyro_offset[0]), (float)1000, 16);
-//      INS_gyro[1] = lsb_to_dps((int16_t)(bmi08_gyro.y-imu_data.gyro_offset[1]), (float)1000, 16);
-//      INS_gyro[2] = lsb_to_dps((int16_t)(bmi08_gyro.z-imu_data.gyro_offset[2]), (float)1000, 16);
-//      imu_data.INS_gyro[0]=lsb_to_dps((int16_t)(bmi08_gyro.x-imu_data.gyro_offset[0]), (float)1000, 16);
-//			imu_data.INS_gyro[1]=lsb_to_dps((int16_t)(bmi08_gyro.y-imu_data.gyro_offset[1]), (float)1000, 16);
-//			imu_data.INS_gyro[2]=lsb_to_dps((int16_t)(bmi08_gyro.z-imu_data.gyro_offset[2]), (float)1000, 16);
-//     attitude_update_madgwick(INS_gyro, INS_accel);
-//		 imu_data.INS_angle[0]=g_yaw;
-//		 imu_data.INS_angle[1]=g_pitch;
-//		 imu_data.INS_angle[2]=g_roll;
-// 
-
-
-//			vTaskDelay(1);
-//		}
-//	
-//}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-///**
-//  ********************************************************
-//  * @file       INS_TASK.c/h
-//  * @brief      IMUÊı¾İ´¦ÀíÈÎÎñ.°åÔØÓĞÁ½¸öIMU£¬Ä¿Ç°ÅäÖÃµÄÊÇBMI088£¬SPI¶ÁÈ¡Êı¾İ
-//  *             Ö»×öÁËÊı¾İ½ÓÊÕ£¬Ã»ÓĞ×ËÌ¬½âËãºÍÈ¥ÁãÆ®
-//  *             Ä¿Ç°´úÂë´æÔÚÒ»Ğ©ÎÊÌâ£¬¼ÓËÙ¶È¼Æ½âËã½Ç¶ÈÒì³££¬µ«ÍÓÂİÒÇÕı³££¬Ê¹ÓÃ½Ç¶ÈÊ±Ê¹ÓÃ
-//  *             INS_angle_gyro[2]Õâ¸öÊı×éÀïµÄ×ËÌ¬£¬ÒòÎªÃ»ÓĞ¼ÓËÙ¶È¼Æ¸¨ÖúĞ£×¼£¬½Ç¶È»ı·Ö´ÓÆô¶¯×´Ì¬¿ªÊ¼
-//  *             ¹ØÓÚĞ£×¼£ºhttps://gitee.com/Enhe1988/flight-commander²Î¿¼Õâ¸ö´úÂëµÄreadme
-//  *             
-//  *             1.0.1°æ±¾¸üĞÂ£ºÕÒµ½ÁË¼ÓËÙ¶È¼Æ³öÎÊÌâµÄÔ­Òò£¬ÔÚÊı¾İ×ª»»Ê±¶ÔÖØÁ¦¼ÓËÙ¶È´¦ÀíÉÙÁËÁ½¸öÖáµ¼ÖÂÒì³£
-//  *             ĞŞ¸´ÁËÕâ¸öÎÊÌâ
-//  * @note       
-//  * @history
-//  *  Version    Date            Author          Modification
-//  *  V1.0.1     2025.10.16        ÕÅÕ×²©          1. done
-//  *
-//  @verbatim
-//  ==============================================================================
-
-//  ==============================================================================
-//  @endverbatim
-//  ********************************************************
-//  */
-//#include "INS_task.h"
-//#include "cmsis_os.h"
-//#include <math.h>
-//#include "bmi088_mm.h"
-//#include "common.h"
-//#include "string.h"
-//#include "main.h"
-//#include "pid.h"
-//#include "ahrs.h"
-//#include "spl06.h"  // ?????
-//#include "biquad_filter.h"
-
-//#define GRAVITY_EARTH  (9.80665f)
-//struct bmi08_sensor_data bmi08_accel;
-//struct bmi08_sensor_data bmi08_gyro;
-//struct bmi08_sensor_data bmi08_accel_offset;//Ğ£×¼Ê¹ÓÃÊı¾İÊµÀı»¯
-//struct bmi08_sensor_data bmi08_gyro_offset;
-//int8_t rslt;
-//struct bmi08_dev bmi08;
-//SPL06_t spl06_inst;   // ??????
-//extern I2C_HandleTypeDef hi2c2; // I2C??
-//IMU_data_t imu_data;//IMUÊı¾İ½á¹¹ÌåÊµÀı»¯
-//float accgyroval[6];
-//int test_speed=0;
-//uint32_t current_time=0;
-//uint32_t prev_time =0;
-//float dt =0;
-//float timing_time =0.001;
-//static fp32 INS_gyro[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_accel[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_mag[3] = {0.0f, 0.0f, 0.0f};
-//static fp32 INS_quat[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-//fp32 INS_angle[3] = {0.0f, 0.0f, 0.0f};      //euler angle, unit rad.Å·À­½Ç µ¥Î» rad
-//fp32 angle[3] = {0.0f, 0.0f, 0.0f}; 
-//#define SAMPLE_FREQ 1000.0f
-//#define M_PI 3.14159265358979323846f
-//volatile float beta = 0.1f;
-//volatile float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-// float g_roll = 0.0f;  // ÎïÀíºá¹ö½Ç (ÈÆXÖá, ×ó)
-// float g_pitch = 0.0f; // ÎïÀí¸©Ñö½Ç (ÈÆYÖá, Ç°)
-// float g_yaw = 0.0f;   // ÎïÀíÆ«º½½Ç (ÈÆZÖá, ÏÂ) (!!! Õâ¸ö»áÆ¯ÒÆ !!!)
-//// ====================================================================
-//// ÊµÀı»¯ 6 ¸öÂË²¨Æ÷£¨3¸ö¸øÍÓÂİÒÇ£¬3¸ö¸ø¼ÓËÙ¶È¼Æ£©
-//// ====================================================================
-//BiquadFilter_t gyro_filter[3];
-//BiquadFilter_t accel_filter[3];
-
-
-///*********************************************************************/
-///*                       Function Declarations                       */
-///*********************************************************************/
-//// ¿ìËÙ·´Æ½·½¸ù
-//float InvSqrt(float x) {
-//    float halfx = 0.5f * x;
-//    float y = x;
-//    long i = *(long*)&y;
-//    i = 0x5f3759df - (i>>1);
-//    y = *(float*)&i;
-//    y = y * (1.5f - (halfx * y * y));
-//    y = y * (1.5f - (halfx * y * y));
-//    return y;
-//}
-//void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, float az) {
-//    float recipNorm;
-//    float s0, s1, s2, s3;
-//    float qDot1, qDot2, qDot3, qDot4;
-//    float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2 ,_8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
-
-//    // ÍÓÂİÒÇ»ı·ÖµÄÊ±¼ä²½³¤
-//    float deltat = 1.0f / SAMPLE_FREQ;
-
-//    // ËÄÔªÊıµ¼Êı (À´×ÔÍÓÂİÒÇ)
-//    qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
-//    qDot2 = 0.5f * (q0 * gx + q2 * gz - q3 * gy);
-//    qDot3 = 0.5f * (q0 * gy - q1 * gz + q3 * gx);
-//    qDot4 = 0.5f * (q0 * gz + q1 * gy - q2 * gx);
-
-//    // ½öÔÚ¼ÓËÙ¶ÈÓĞĞ§Ê±²Å½øĞĞĞŞÕı (·ÀÖ¹³ıÒÔ0)
-//    if(!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
-
-//        // ¹éÒ»»¯¼ÓËÙ¶È¼Æ¶ÁÊı
-//        recipNorm = InvSqrt(ax * ax + ay * ay + az * az);
-//        ax *= recipNorm;
-//        ay *= recipNorm;
-//        az *= recipNorm;   
-
-//        // ¸¨Öú±äÁ¿
-//        _2q0 = 2.0f * q0;
-//        _2q1 = 2.0f * q1;
-//        _2q2 = 2.0f * q2;
-//        _2q3 = 2.0f * q3;
-//        _4q0 = 4.0f * q0;
-//        _4q1 = 4.0f * q1;
-//        _4q2 = 4.0f * q2;
-//        _8q1 = 8.0f * q1;
-//        _8q2 = 8.0f * q2;
-//        q0q0 = q0 * q0;
-//        q1q1 = q1 * q1;
-//        q2q2 = q2 * q2;
-//        q3q3 = q3 * q3;
-
-//        // Ìİ¶ÈÏÂ½µËã·¨ (Ä¿±êº¯Êı)£¬»ùÓÚÖØÁ¦ÏòÁ¿ [0, 0, 1]
-//        s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-//        s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-//        s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
-//        s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-//        
-//        // ¹éÒ»»¯Ìİ¶È
-//        recipNorm = InvSqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3);
-//        s0 *= recipNorm;
-//        s1 *= recipNorm;
-//        s2 *= recipNorm;
-//        s3 *= recipNorm;
-
-//        // Ó¦ÓÃĞŞÕı (ÓÃÌİ¶È¼õÈ¥ÍÓÂİÒÇÆ¯ÒÆ)
-//        qDot1 -= beta * s0;
-//        qDot2 -= beta * s1;
-//        qDot3 -= beta * s2;
-//        qDot4 -= beta * s3;
-//    }
-
-//    // »ı·ÖËÄÔªÊıµ¼Êı
-//    q0 += qDot1 * deltat;
-//    q1 += qDot2 * deltat;
-//    q2 += qDot3 * deltat;
-//    q3 += qDot4 * deltat;
-
-//    // ¹éÒ»»¯ËÄÔªÊı
-//    recipNorm = InvSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-//    q0 *= recipNorm;
-//    q1 *= recipNorm;
-//    q2 *= recipNorm;
-//    q3 *= recipNorm;
-//}
-//void attitude_update_madgwick(float* INS_gyro, float* INS_accel)
-//{
-
-
-//   
-//    float gx_algo_rad = -INS_gyro[2] * (M_PI / 180.0f); // Algo X = User Y
-//    float gy_algo_rad = -INS_gyro[0] * (M_PI / 180.0f); // Algo Y = -User X
-//    float gz_algo_rad = INS_gyro[1] * (M_PI / 180.0f); // Algo Z = User Z
-
-// 
-//    float ax_algo = INS_accel[0]; // Algo X = User Y
-//    float ay_algo = INS_accel[1]; // Algo Y = -User X
-//    float az_algo = INS_accel[2]; // Algo Z = User Z
-
-//   
-//    MadgwickAHRSupdateIMU(gx_algo_rad, gy_algo_rad, gz_algo_rad, 
-//                          ax_algo, ay_algo, az_algo);
-
-//   
-
-//  
-//    // Roll (ºá¹ö½Ç£¬ÈÆ X ÖáĞı×ª)
-//    float sinr_cosp = 2.0f * (q0 * q1 + q2 * q3);
-//    float cosr_cosp = 1.0f - 2.0f * (q1 * q1 + q2 * q2);
-//    g_roll = atan2f(sinr_cosp, cosr_cosp) * (180.0f / M_PI);
-
-//    // Pitch (¸©Ñö½Ç£¬ÈÆ Y ÖáĞı×ª)
-//    float sinp = 2.0f * (q0 * q2 - q3 * q1);
-//    if (fabsf(sinp) >= 1.0f) {
-//        // Ê¹ÓÃ copysign ´¦Àí 90 ¶ÈËÀËøÇé¿ö
-//        g_pitch = copysignf(M_PI / 2.0f, sinp) * (180.0f / M_PI);
-//    } else {
-//        g_pitch = asinf(sinp) * (180.0f / M_PI);
-//    }
-
-//    // Yaw (Æ«º½½Ç£¬ÈÆ Z ÖáĞı×ª)
-//    float siny_cosp = 2.0f * (q0 * q3 + q1 * q2);
-//    float cosy_cosp = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-//    g_yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / M_PI);
-//}
-//const IMU_data_t*get_imu_data_point(void)
-//{
-//	return &imu_data;
-//}
-///*!
-// * @brief This internal API is used to initialize the bmi08 sensor
-// */
-//static void init_bmi08(struct bmi08_dev *bmi08dev);
-
-///*!
-// * @brief This internal API is used to configure accel and gyro data ready interrupts
-// */
-//static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev);
-
-///*!
-// *  @brief This function converts lsb to meter per second squared for 16 bit accelerometer at
-// *  range 2G, 4G, 8G or 16G.
-// *
-// *  @param[in] val       : LSB from each axis.
-// *  @param[in] g_range   : Gravity range.
-// *  @param[in] bit_width : Resolution for accel.
-// *
-// *  @return Value in Meter Per second squared.
-// */
-//static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width);
-
-///*!
-// *  @brief This function converts lsb to degree per second for 16 bit gyro at
-// *  range 125, 250, 500, 1000 or 2000dps.
-// *
-// *  @param[in] val       : LSB from each axis.
-// *  @param[in] dps       : Degree per second.
-// *  @param[in] bit_width : Resolution for gyro.
-// *
-// *  @return Value in Degree Per Second.
-// */
-//static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width);
-///*********************************************************************/
-///*                          Functions                                */
-///*********************************************************************/
-
-///*!
-// *  @brief This internal API is used to initializes the bmi08 sensor
-// *
-// *  @param[in] void
-// *
-// *  @return void
-// *
-// */
-//static void init_bmi08(struct bmi08_dev *bmi08dev)
-//{
-//    int8_t rslt;
-
-//    /* Initialize bmi08 sensors (accel & gyro) *///¶ÁÈ¡¼ÓËÙ¶È¼ÆºÍÍÓÂİÒÇµÄĞ¾Æ¬id
-//    if (bmi088_mma_init(bmi08dev) == BMI08_OK && bmi08g_init(bmi08dev) == BMI08_OK)
-//	
-//    {
-////        printf("BMI08 initialization success!\n");
-////        printf("Accel chip ID - 0x%x\n", bmi08dev->accel_chip_id);
-////        printf("Gyro chip ID - 0x%x\n", bmi08dev->gyro_chip_id);
-
-//        /* Reset the accelerometer */
-//        rslt = bmi08a_soft_reset(bmi08dev);
-//			  
-//    }
-//    else
-//    {
-//			
-////        printf("BMI08 initialization failure!\n");
-//        return;
-//    }
-//    
-//    if (rslt == BMI08_OK)
-//    {
-//        /* Set accel power mode */
-//        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-//        rslt = bmi08a_set_power_mode(bmi08dev);
-//    }
-
-//    if (rslt == BMI08_OK)
-//    {
-//        bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-//        rslt = bmi08g_set_power_mode(bmi08dev);
-//    }
-
-//    if (rslt == BMI08_OK)
-//    {
-//        bmi08dev->accel_cfg.odr = BMI08_ACCEL_ODR_800_HZ;//100
-//        bmi08dev->accel_cfg.range = BMI088_MM_ACCEL_RANGE_6G;
-
-//        bmi08dev->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
-//        bmi08dev->accel_cfg.bw = BMI08_ACCEL_BW_NORMAL; /* Bandwidth and OSR are same */
-
-//        rslt = bmi08a_set_power_mode(bmi08dev);
-
-//        if (rslt == BMI08_OK)
-//        {
-//            rslt = bmi088_mma_set_meas_conf(bmi08dev);
-//            bmi08_check_rslt("bmi088_mma_set_meas_conf", rslt);
-
-//            bmi08dev->gyro_cfg.odr = BMI08_GYRO_BW_116_ODR_1000_HZ;//32/100
-//            bmi08dev->gyro_cfg.range = BMI08_GYRO_RANGE_1000_DPS;//1000
-//            bmi08dev->gyro_cfg.bw = BMI08_GYRO_BW_32_ODR_100_HZ;//32/100
-//            bmi08dev->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
-
-//            rslt = bmi08g_set_power_mode(bmi08dev);
-
-//            if (rslt == BMI08_OK)
-//            {
-//                rslt = bmi08g_set_meas_conf(bmi08dev);
-//                bmi08_check_rslt("bmi08g_set_meas_conf", rslt);
-//            }
-//        }
-//    }
-//}
-//static void configure_accel_gyro_data_ready_interrupts(struct bmi08_dev *bmi08dev)
-//{
-//    int8_t rslt;
-//    struct bmi08_accel_int_channel_cfg accel_int_config;
-//    struct bmi08_gyro_int_channel_cfg gyro_int_config;
-
-//    /* Configure the Interrupt configurations for accel */
-//    accel_int_config.int_channel = BMI08_INT_CHANNEL_1;
-//    accel_int_config.int_type = BMI08_ACCEL_INT_DATA_RDY;
-//    accel_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-//    accel_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-//    accel_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-
-//    /* Set the interrupt configuration */
-//    rslt = bmi088_mma_set_int_config(&accel_int_config, BMI088_MM_ACCEL_DATA_RDY_INT, bmi08dev);
-
-//    if (rslt == BMI08_OK)
-//    {
-//        /* Configure the Interrupt configurations for gyro */
-//        gyro_int_config.int_channel = BMI08_INT_CHANNEL_3;
-//        gyro_int_config.int_type = BMI08_GYRO_INT_DATA_RDY;
-//        gyro_int_config.int_pin_cfg.enable_int_pin = BMI08_ENABLE;
-//        gyro_int_config.int_pin_cfg.lvl = BMI08_INT_ACTIVE_HIGH;
-//        gyro_int_config.int_pin_cfg.output_mode = BMI08_INT_MODE_PUSH_PULL;
-
-//        rslt = bmi08g_set_int_config(&gyro_int_config, bmi08dev);
-//    }
-
-//    if (rslt != BMI08_OK)
-//    {
-////        printf("Failure in interrupt configurations \n");
-//        return;
-//    }
-//}
-///*!
-// * @brief This function converts lsb to meter per second squared for 16 bit accelerometer at
-// * range 2G, 4G, 8G or 16G.
-// */
-//static float lsb_to_mps2(int16_t val, float g_range, uint8_t bit_width)
-//{
-//    double power = 2;
-
-//    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-
-//    return (GRAVITY_EARTH * val * g_range) / half_scale;
-//}
-
-///*!
-// * @brief This function converts lsb to degree per second for 16 bit gyro at
-// * range 125, 250, 500, 1000 or 2000dps.
-// */
-//static float lsb_to_dps(int16_t val, float dps, uint8_t bit_width)
-//{
-//    double power = 2;
-
-//    float half_scale = (float)((pow((double)power, (double)bit_width) / 2.0f));
-
-//    return (dps / (half_scale)) * (val);
-//}
-//void IMU_data_init(IMU_data_t *imu_data_init)
-//{
-//	//³õÊ¼»¯×ËÌ¬½âËãÏà¹Ø±äÁ¿
-//	memset(imu_data_init->accel_offset,0,sizeof(imu_data_init->accel_offset));
-//	memset(imu_data_init->gyro_offset,0,sizeof(imu_data_init->gyro_offset));
-//	memset(imu_data_init->INS_gyro,0,sizeof(imu_data_init->INS_gyro));
-//	memset(imu_data_init->INS_accel,0,sizeof(imu_data_init->INS_accel));
-//	memset(imu_data_init->accel_offset,0,sizeof(imu_data_init->accel_offset));
-//	memset(imu_data_init->INS_angle_gyro,0,sizeof(imu_data_init->INS_angle_gyro));
-//	memset(imu_data_init->INS_angle_accel,0,sizeof(imu_data_init->INS_angle_accel));
-//	imu_data_init->alpha=0.98;
-//	imu_data_init->IMU_init_flag=false;
-//}
-//void offset_input(IMU_data_t *imu_data_offset)
-//{  
-//	//ÕâÀïĞ´ÈëµÄÊÇĞ£×¼Ö®ºóµÄÁãÆ®
-//	imu_data_offset->accel_offset[0]=-182;//-301
-//	imu_data_offset->accel_offset[1]=418;//-207
-//	imu_data_offset->accel_offset[2]=20;//-59
-//	
-//	imu_data_offset->gyro_offset[0]=5.0;//10.76
-//	imu_data_offset->gyro_offset[1]=-0.1;//3.83
-//	imu_data_offset->gyro_offset[2]=-0.8;//1.47
-//}
-
-//void autooffset(IMU_data_t *imu_data_cail)
-//{
-//	//½øĞĞĞ£×¼£¬ÍÓÂİÒÇÓÃÔ­Ê¼Êı¾İÈ¥ÁãÆ®£¬¼ÓËÙ¶È¼Æ¼õÈ¥5461.3£¬Õâ¸öÖµ¸ù¾İ´ø¿íºÍÁ¿³Ì¼ÆËãµÃ³ö£¬¸Ä±ä²ÎÊıÊ±ĞèÒª¸Ä±äÕâ¸öÖµ
-//	//Ğ£×¼Ê±£¬È·±£IMUµÄz·½ÏòÊúÖ±ÏòÏÂ£¬
-//	for(int i=0;i<1000;i++)
-//	{
-//  bmi088_mma_get_data(&bmi08_accel_offset, &bmi08);
-//	bmi08g_get_data(&bmi08_gyro_offset, &bmi08);
-//	imu_data_cail->accel_offset[0]+=bmi08_accel_offset.x;
-//	imu_data_cail->accel_offset[1]+=bmi08_accel_offset.y;
-//	imu_data_cail->accel_offset[2]+=bmi08_accel_offset.z;
-//	imu_data_cail->gyro_offset[0]+=bmi08_gyro_offset.x;
-//	imu_data_cail->gyro_offset[1]+=bmi08_gyro_offset.y;
-//	imu_data_cail->gyro_offset[2]+=bmi08_gyro_offset.z;
-//	HAL_Delay(10);
-//	}
-//	imu_data_cail->accel_offset[0]/=1000;
-//	imu_data_cail->accel_offset[1]/=1000;
-//	imu_data_cail->accel_offset[2]/=1000;
-//	imu_data_cail->gyro_offset[0]/=1000;
-//	imu_data_cail->gyro_offset[1]/=1000;
-//	imu_data_cail->gyro_offset[2]/=1000;
-//	imu_data_cail->accel_offset[2]-=5461.3;//ÕâÀïĞèÒª¼õÈ¥Ò»¸öÖØÁ¦¼ÓËÙ¶È
-//}
-//void INS_task(void const *pvParameters)
-//{   
-//	  vTaskDelay(1000);
-//	  bmi08_interface_init(&bmi08, BMI08_SPI_INTF);//³õÊ¼»¯bmi088ÎªspiÄ£Ê½£¬Í¬Ê±Ìá¹©stm32µÄspiºÍdelay²Ù×÷µÄapi
-//	  init_bmi08(&bmi08);
-//		SPL06_Init(&spl06_inst, &hi2c2);
-//	  IMU_data_init(&imu_data);
-//	  //autooffset(&imu_data);//Ğ£×¼º¯Êı
-//	  offset_input(&imu_data);//Èç¹ûĞÂ°å×ÓĞèÒªĞ£×¼ÕâÀïÒªÓÃĞ£×¼º¯Êı£¬²»Ê¹ÓÃÕâ¸öº¯Êı
-//		uint8_t baro_divider = 0;  // ??:????????
-
-//	// ====================================================================
-//    // ÈÎÎñÆô¶¯Ç°£¬ÅäÖÃËùÓĞµÄ¶ş½×ÂË²¨Æ÷
-//    // ²ÎÊı1£ºÂË²¨Æ÷¾ä±ú | ²ÎÊı2£º²ÉÑùÂÊ1000Hz | ²ÎÊı3£º½ØÖ¹ÆµÂÊ10hz
-//    // ====================================================================
-//    float filter_cutoff = 10.0f; // ÆËÒíÆµÂÊÊÇ20Hz£¬½ØÖ¹ÉèÎª10Hz
-//    
-//    BiquadFilter_Setup(&gyro_filter[0], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ X
-//    BiquadFilter_Setup(&gyro_filter[1], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ Y
-//    BiquadFilter_Setup(&gyro_filter[2], SAMPLE_FREQ, filter_cutoff); // ÍÓÂİÒÇ Z
-//    
-//    BiquadFilter_Setup(&accel_filter[0], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ X
-//    BiquadFilter_Setup(&accel_filter[1], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ Y
-//    BiquadFilter_Setup(&accel_filter[2], SAMPLE_FREQ, filter_cutoff); // ¼ÓËÙ¶È¼Æ Z
-//	
-//	  while (1)
-//    {
-// // ??:?????(?20???????)
-//        baro_divider++;
-//        if (baro_divider >= 20) {
-//            baro_divider = 0;
-
-//            // [A] ???????? (???)
-//            if (spl06_inst.data_ready) {
-//                // ????????
-//                SPL06_Process_Data(&spl06_inst);
-
-//                // ?? spl06_inst.altitude ??????
-//                // ????????IMU????
-//                // imu_data.baro_alt = spl06_inst.altitude;
-//                // imu_data.baro_pressure = spl06_inst.pressure;
-//            }
-
-//            // [B] ????? DMA ??
-//            SPL06_Start_Read_DMA(&spl06_inst);
-//        }
-//			rslt = bmi088_mma_get_data(&bmi08_accel, &bmi08);
-//      bmi08_check_rslt("bmi088_mma_get_data", rslt);
-//			imu_data.bmi08_accel_raw.x=bmi08_accel.x;//¿½±´Ò»·İµ½×Ô¶¨Òå½á¹¹ÌåÀï
-//			imu_data.bmi08_accel_raw.y=bmi08_accel.y;
-//			imu_data.bmi08_accel_raw.z=bmi08_accel.z;
-//      INS_accel[0] = lsb_to_mps2(bmi08_accel.x-imu_data.accel_offset[0], (float)6, 16);
-//      INS_accel[1] = lsb_to_mps2(bmi08_accel.y-imu_data.accel_offset[1], (float)6, 16);
-//      INS_accel[2] = lsb_to_mps2(bmi08_accel.z-imu_data.accel_offset[2], (float)6, 16);
-//			imu_data.INS_accel[0]=lsb_to_mps2(bmi08_accel.x-imu_data.accel_offset[0], (float)6, 16);
-//			imu_data.INS_accel[1]=lsb_to_mps2(bmi08_accel.y-imu_data.accel_offset[1], (float)6, 16);
-//			imu_data.INS_accel[2]=lsb_to_mps2(bmi08_accel.z-imu_data.accel_offset[2], (float)6, 16);
-//      rslt = bmi08g_get_data(&bmi08_gyro, &bmi08);
-//      bmi08_check_rslt("bmi08g_get_data", rslt);
-//			imu_data.bmi08_gyro_raw.x=bmi08_gyro.x;//¿½±´Ò»·İµ½×Ô¶¨Òå½á¹¹ÌåÀï
-//			imu_data.bmi08_gyro_raw.y=bmi08_gyro.y;
-//			imu_data.bmi08_gyro_raw.z=bmi08_gyro.z;
-//      INS_gyro[0] = lsb_to_dps((int16_t)(bmi08_gyro.x-imu_data.gyro_offset[0]), (float)1000, 16);
-//      INS_gyro[1] = lsb_to_dps((int16_t)(bmi08_gyro.y-imu_data.gyro_offset[1]), (float)1000, 16);
-//      INS_gyro[2] = lsb_to_dps((int16_t)(bmi08_gyro.z-imu_data.gyro_offset[2]), (float)1000, 16);
-//      imu_data.INS_gyro[0]=lsb_to_dps((int16_t)(bmi08_gyro.x-imu_data.gyro_offset[0]), (float)1000, 16);
-//			imu_data.INS_gyro[1]=lsb_to_dps((int16_t)(bmi08_gyro.y-imu_data.gyro_offset[1]), (float)1000, 16);
-//			imu_data.INS_gyro[2]=lsb_to_dps((int16_t)(bmi08_gyro.z-imu_data.gyro_offset[2]), (float)1000, 16);
-//     attitude_update_madgwick(INS_gyro, INS_accel);
-//		 imu_data.INS_angle[0]=g_yaw;
-//		 imu_data.INS_angle[1]=g_pitch;
-//		 imu_data.INS_angle[2]=g_roll;
-// 
-
-
-//			vTaskDelay(1);
-//		}
-//	
-//}
+static bool start_imu(void)
+{
+    if (!imu_init())
+        return false;
+    bool calibrate =
+        imu_get_type() == IMU_TYPE_BMI088 ? IMU_CALIB_BMI088_ON_BOOT : IMU_CALIB_ICM_ON_BOOT;
+    if (!calibrate)
+        imu_calib_load_stored();
+    imu_start();
+    if (!g_imu_status.running)
+        return false;
+    if (calibrate) {
+        imu_calib_run(IMU_CALIB_SAMPLES);
+        if (!g_imu_bias.valid)
+            return false;
+    }
+    return true;
+}
+
+void INS_task(void const *pvParameters)
+{
+    (void)pvParameters;
+    vTaskDelay(pdMS_TO_TICKS(1000U));
+    g_imu_init_ok = start_imu();
+    if (!g_imu_init_ok) {
+        invalidate_attitude();
+        for (;;)
+            vTaskSuspend(NULL);
+    }
+#if BSP_ENABLE_SPL06
+    const bool barometer_ready = SPL06_Init(&spl06_inst, &hi2c2) == 0U;
+#endif
+    /* Only ICM-45686 has an 800 Hz gyro. Process new timestamps exactly once. */
+    ins_filter_init(imu_get_type() == IMU_TYPE_ICM45686 ? 800.0f : 1000.0f);
+    /* Never pass a pre-calibration snapshot into the attitude controller. */
+    ImuData sample;
+    if (imu_read(&sample)) {
+        previous_us = sample.timestamp;
+        have_previous = true;
+    }
+    TickType_t wake = xTaskGetTickCount();
+#if BSP_ENABLE_SPL06
+    uint32_t last_baro_ms = HAL_GetTick();
+#endif
+    for (;;) {
+#if BSP_ENABLE_SPL06
+        uint32_t now = HAL_GetTick();
+        if (barometer_ready && (uint32_t)(now - last_baro_ms) >= 20U) {
+            last_baro_ms = now;
+            if (spl06_inst.data_ready)
+                SPL06_Process_Data(&spl06_inst);
+            SPL06_Start_Read_DMA(&spl06_inst);
+        }
+#endif
+        if (imu_read(&sample)) {
+            (void)ins_process_sample(&sample);
+        } else {
+            invalidate_attitude();
+        }
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(1U));
+    }
+}

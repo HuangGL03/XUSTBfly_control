@@ -118,8 +118,9 @@ void MX_FREERTOS_Init(void) {
   osThreadDef(FLOW_RX, flow_rx_task, osPriorityNormal, 0, 512);
   if (osThreadCreate(osThread(FLOW_RX), NULL) == NULL) Error_Handler();
   /* add threads, ... */
-  	osThreadDef(INS, INS_task, osPriorityHigh, 0, 256);
+  osThreadDef(INS, INS_task, osPriorityHigh, 0, 512);
   imuTaskHandle = osThreadCreate(osThread(INS), NULL);
+  if (imuTaskHandle == NULL) Error_Handler();
 	
 	osThreadDef(FLY_CTRL, Aircraft_ctrl_task, osPriorityNormal, 0, 256);
   fly_ctrlTaskHandle = osThreadCreate(osThread(FLY_CTRL), NULL);

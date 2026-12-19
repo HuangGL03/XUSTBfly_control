@@ -34,7 +34,8 @@
 #include "string.h"
 #include "spl06.h"
 #include "mavlink.h"
-#include "common.h"
+#include "bsp_platform.h"
+#include "bsp_config.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -109,6 +110,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+  bsp_time_init();
    HAL_Delay_us_init(480);//给IMU用的延时
   /* USER CODE END SysInit */
 
@@ -119,7 +121,10 @@ int main(void)
   MX_SPI1_Init();
   MX_USART3_UART_Init();
   MX_TIM3_Init();
+#if BSP_ENABLE_SPL06
   MX_I2C2_Init();
+#endif
+  MX_SPI4_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   Mavlink_Init();//初始化串口DMA以及环形缓冲区

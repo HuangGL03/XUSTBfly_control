@@ -34,14 +34,17 @@ extern "C" {
 
 extern SPI_HandleTypeDef hspi1;
 
+extern SPI_HandleTypeDef hspi4;
+
 /* USER CODE BEGIN Private defines */
 
 /* USER CODE END Private defines */
 
 void MX_SPI1_Init(void);
+void MX_SPI4_Init(void);
 
 /* USER CODE BEGIN Prototypes */
-uint8_t SPI1_ReadWriteByte(uint8_t TxData);//����ʵ������
+HAL_StatusTypeDef SPI1_TransferByte(uint8_t tx, uint8_t *rx);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

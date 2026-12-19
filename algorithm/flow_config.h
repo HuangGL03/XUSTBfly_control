@@ -1,7 +1,7 @@
 #pragma once
 
 /* QGC 速度环调试：1 发送期望与实测速度，0 恢复上位机 yaw 遥测。 */
-#define MAVLINK_QGC_FLOW_DEBUG_ENABLE 1
+#define MAVLINK_QGC_FLOW_DEBUG_ENABLE 0
 #define MAVLINK_QGC_FLOW_DEBUG_PERIOD_MS 100U
 
 /* B=1、C=0 光流控速模式调参。高度向上为正，水平速度沿机体前、右为正。
@@ -16,7 +16,7 @@
 #define FLOW_RUN_HEIGHT_I_SLEW   3.5f   /* 高度积分项每秒最大变化量，单位为推力指令 */
 #define FLOW_RUN_HEIGHT_KD      20.0f   /* 推力指令/(m/s) */
 #define FLOW_RUN_TARGET_HEIGHT_M  1.0f   /* 光流定高的旋转中心离地目标，单位 m */
-#define FLOW_RUN_THRUST_MAX     340.0f   /* 垂直控制的基础推力上限，单位为混控前的推力指令 */
+#define FLOW_RUN_THRUST_MAX     540.0f   /* 定高基础推力上限，覆盖 RUN 的 100% 油门（100 × 5.40） */
 #define FLOW_RUN_THRUST_SLEW    250.0f   /* 基础推力每秒最大变化量，同时限制上升和下降 */
 #define FLOW_RUN_MANUAL_SCALE     3.40f  /* 测距失效时，每 1 个油门杆量对应的手动推力指令 */
 

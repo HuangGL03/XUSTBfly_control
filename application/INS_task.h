@@ -1,58 +1,61 @@
 #ifndef __INS_TASK_H__
 #define __INS_TASK_H__
+#include <stdbool.h>
+#include <stdint.h>
 #include "bmi08_defs.h"
 #define PI 3.14159265358979323846
-#define DEG_TO_RAD 0.01745329 //½Ç¶È×ª»¡¶È³£Á¿
+#define DEG_TO_RAD 0.01745329 //è§’åº¦è½¬å¼§åº¦å¸¸é‡
 #define RAD_TO_DEG 57.29578
 
-typedef struct
-{
-	/*
-	 raw data variable
+typedef struct {
+    /*
+	 BMI088-only legacy debug counts
 	*/
-	 struct bmi08_sensor_data bmi08_accel_raw;//raw accel data
-   struct bmi08_sensor_data bmi08_gyro_raw;//raw gyro data
-   float  INS_gyro[3];//after calibrated real gyro data
-	 float  INS_accel[3];//after calibrated real accel data
-   float  gyro_offset[3];//gyro calibrated data zero shift
-   float  accel_offset[3];//accel calibrated data zero shift
-	 float  INS_quat[4];//quaternion array
-	 float  INS_angle_gyro[3];// gyro integral get euler angle
-	 float  INS_angle_accel[3];// accel resolving get euler angle
-	 float  INS_angle[3];//final output euler angle
-	 float  alpha ;//scale factor
-	/*
+    struct bmi08_sensor_data bmi08_accel_raw; //raw accel data
+    struct bmi08_sensor_data bmi08_gyro_raw;  //raw gyro data
+    float INS_gyro[3];                        //æ—§æ§åˆ¶å™¨è½´åºçš„è§’é€Ÿåº¦ï¼Œå•ä½ Â°/s
+    float INS_accel[3];                       //æ—§è§£ç®—è½´åºçš„åŠ é€Ÿåº¦ï¼Œå•ä½ m/sÂ²
+    float gyro_offset[3];                     //gyro calibrated data zero shift
+    float accel_offset[3];                    //accel calibrated data zero shift
+    float INS_quat[4];                        //quaternion array
+    float INS_angle_gyro[3];                  // gyro integral get euler angle
+    float INS_angle_accel[3];                 // accel resolving get euler angle
+    float INS_angle[3];                       //åèˆªã€ä¿¯ä»°ã€æ¨ªæ»šï¼Œå•ä½ Â°
+    float alpha;                              //scale factor
+                                              /*
 	Auxiliary initialization variable
 	*/
-  bool IMU_init_flag;  //accel Auxiliary initialization flag
-	float pitch_setup_data;// pitch start angle
-	float roll_setup_data;  //roll start angle
+    bool IMU_init_flag;                       //true only after first usable sample
+    float pitch_setup_data;                   // pitch start angle
+    float roll_setup_data;                    //roll start angle
+    uint32_t sample_us;                       /* DWT timestamp of selected IMU sample */
+    uint32_t update_ms;                       /* HAL time for control and optical flow */
 } IMU_data_t;
 typedef struct {
-    float roll_rad, pitch_rad;  /* ºá¹ö½Ç¡¢¸©Ñö½Ç£¬µ¥Î» rad£»ÓÃÓÚ½«Ğ±¾àÍ¶Ó°³É´¹Ö±¸ß¶È */
-    float gyro_rads[3];  /* ×ËÌ¬½âËãÖáµÄ½ÇËÙ¶È£¬rad/s£¬¹âÁ÷²¹³¥Ê¹ÓÃÇ°Á½Öá */
-    float quat[4];       /* Í¬Ò»²ÉÑùÖÜÆÚµÄ×ËÌ¬ËÄÔªÊı£¬°´ w¡¢x¡¢y¡¢z ÅÅÁĞ */
-    uint32_t update_ms;  /* ±¾´Î×ËÌ¬¿ìÕÕµÄÏµÍ³Ê±¼ä´Á£¬µ¥Î» ms */
-    bool valid;  /* ±¾´Î¼ÓËÙ¶È¼ÆºÍÍÓÂİÒÇÊı¾İ¾ù¶ÁÈ¡³É¹¦ */
+    float roll_rad, pitch_rad; /* æ¨ªæ»šè§’ã€ä¿¯ä»°è§’ï¼Œå•ä½ radï¼›ç”¨äºå°†æ–œè·æŠ•å½±æˆå‚ç›´é«˜åº¦ */
+    float gyro_rads[3];        /* å§¿æ€è§£ç®—è½´çš„è§’é€Ÿåº¦ï¼Œrad/sï¼Œå…‰æµè¡¥å¿ä½¿ç”¨å‰ä¸¤è½´ */
+    float quat[4];             /* åŒä¸€é‡‡æ ·å‘¨æœŸçš„å§¿æ€å››å…ƒæ•°ï¼ŒæŒ‰ wã€xã€yã€z æ’åˆ— */
+    uint32_t update_ms;        /* æœ¬æ¬¡å§¿æ€å¿«ç…§çš„ç³»ç»Ÿæ—¶é—´æˆ³ï¼Œå•ä½ ms */
+    bool valid;                /* æœ¬æ¬¡åŠ é€Ÿåº¦è®¡å’Œé™€èºä»ªæ•°æ®å‡è¯»å–æˆåŠŸ */
 } FlowAttitude_t;
 
-/* ÔÚÈÎÎñÖĞ¸´ÖÆÍ¬Ò»Ê±¿ÌµÄ×ËÌ¬ºÍ½ÇËÙ¶È£¬·µ»Ø¸Ã¿ìÕÕµÄÓĞĞ§±êÖ¾¡£ */
+/* ä»»åŠ¡ä¸Šä¸‹æ–‡å¤åˆ¶æœ€è¿‘çš„å§¿æ€å’Œè§’é€Ÿåº¦å¿«ç…§ï¼Œè¿”å›å¿«ç…§çš„æœ‰æ•ˆæ ‡å¿—ã€‚ */
+bool ins_get_snapshot(IMU_data_t *out);
 bool ins_get_flow_attitude(FlowAttitude_t *out);
 void INS_task(void const *pvParameters);
-const IMU_data_t*get_imu_data_point(void);
-#define INS_YAW_ADDRESS_OFFSET    0
-#define INS_PITCH_ADDRESS_OFFSET  1
-#define INS_ROLL_ADDRESS_OFFSET   2
+const IMU_data_t *get_imu_data_point(void);
+#define INS_YAW_ADDRESS_OFFSET 0
+#define INS_PITCH_ADDRESS_OFFSET 1
+#define INS_ROLL_ADDRESS_OFFSET 2
 
-#define BMI088_ACCEL_3G_SEN     0.0008974358974f
-#define BMI088_ACCEL_6G_SEN     0.00179443359375f
-#define BMI088_ACCEL_12G_SEN    0.0035888671875f
-#define BMI088_ACCEL_24G_SEN    0.007177734375f
+#define BMI088_ACCEL_3G_SEN 0.0008974358974f
+#define BMI088_ACCEL_6G_SEN 0.00179443359375f
+#define BMI088_ACCEL_12G_SEN 0.0035888671875f
+#define BMI088_ACCEL_24G_SEN 0.007177734375f
 
-
-#define BMI088_GYRO_2000_SEN    0.00106526443603169529841533860381f
-#define BMI088_GYRO_1000_SEN    0.00053263221801584764920766930190693f
-#define BMI088_GYRO_500_SEN     0.00026631610900792382460383465095346f
-#define BMI088_GYRO_250_SEN     0.00013315805450396191230191732547673f
-#define BMI088_GYRO_125_SEN     0.000066579027251980956150958662738366f
+#define BMI088_GYRO_2000_SEN 0.00106526443603169529841533860381f
+#define BMI088_GYRO_1000_SEN 0.00053263221801584764920766930190693f
+#define BMI088_GYRO_500_SEN 0.00026631610900792382460383465095346f
+#define BMI088_GYRO_250_SEN 0.00013315805450396191230191732547673f
+#define BMI088_GYRO_125_SEN 0.000066579027251980956150958662738366f
 #endif

@@ -31,8 +31,10 @@
 #include "pid.h"
 #include "adrc.h"
 #include "INS_task.h"
+#include "imu_learning.h"
 #include "filter.h"
 #include "spl06.h"
+#include "bsp_config.h"
 
 #include <float.h>
 #include <math.h>
@@ -50,7 +52,9 @@ int set_yaw = 0;
 int now_yaw = 0;
 
 /* SPL06 气压计对象 */
+#if BSP_ENABLE_SPL06
 extern SPL06_t spl06_inst;
+#endif
 
 
 /* ========================================================== */
@@ -120,6 +124,8 @@ float altitude_motor = 0.0f;
 /* ========================================================== */
 
 #define MOTOR_PWM_BASE          1000.0f
+#define LEFT_MOTOR_PWM_OFFSET   50.0f
+#define RIGHT_MOTOR_PWM_OFFSET  0.0f
 
 #define MOTOR_CMD_MIN           0.0f
 #define MOTOR_CMD_MAX           900.0f
@@ -147,7 +153,7 @@ float altitude_motor = 0.0f;
  */
 
 
-#define RUN_THROTTLE_SCALE      3.40f  					  /* 普通 RUN 与手动油门光流模式共用的基础推力比例 */
+#define RUN_THROTTLE_SCALE      5.40f  					  /* 普通 RUN 与手动油门光流模式共用的基础推力比例 */
 #define RUN_ROLL_SCALE          0.18f
 #define RUN_PITCH_SCALE         0.20f
 #define RUN_YAW_SCALE           0.004f
@@ -170,6 +176,8 @@ static struct {
     float previous_height_m;                              /* 上一次参与差分的离地高度，单位 m */
     float target_height_m;                                /* 光流定高的固定离地高度目标，单位 m */
     float vz_mps;                                         /* 低通滤波后的实测升降速度，向上为正，单位 m/s */
+    float run_hover_thrust;                               /* RUN 切入定高瞬间的混控前基础推力 */
+    bool run_hover_pending;                               /* 若首帧测距未就绪，保留基准直到首个有效样本 */
     float thrust;                                         /* 上次经过变化率限制后输出的基础推力指令 */
 } flow_run;
 /* ---------------- Roll 自学习补偿参数 ---------------- */
@@ -282,21 +290,22 @@ fp32 PID_Alt[3] = {0.1f, 0.0f, 0.0f};
 /* ======================= ADRC 参数 ========================= */
 /* ========================================================== */
 
+/* Rate-loop gains fitted to PID outputs on simulated 1 ms replay traces. */
 #define ADRC_CTRL_DT_S          0.001f
 
-#define ADRC_ROLL_B0            0.050f
-#define ADRC_ROLL_KP            0.028f
-#define ADRC_ROLL_WO            35.0f
+#define ADRC_ROLL_B0            36.56f
+#define ADRC_ROLL_KP            16.227f
+#define ADRC_ROLL_WO            5.396f
 #define ADRC_ROLL_OUT_LIMIT     500.0f
 
-#define ADRC_PITCH_B0           1.0f
-#define ADRC_PITCH_KP           0.49f
-#define ADRC_PITCH_WO           30.0f
+#define ADRC_PITCH_B0           35.59f
+#define ADRC_PITCH_KP           16.655f
+#define ADRC_PITCH_WO           5.842f
 #define ADRC_PITCH_OUT_LIMIT    100.0f
 
-#define ADRC_YAW_B0             1.0f
-#define ADRC_YAW_KP             0.80f
-#define ADRC_YAW_WO             30.0f
+#define ADRC_YAW_B0             20.9f
+#define ADRC_YAW_KP             11.02f
+#define ADRC_YAW_WO             4.5f
 #define ADRC_YAW_OUT_LIMIT      100.0f
 
 
@@ -594,13 +603,22 @@ void Aircraft_ctrl_task(void const *pvParameters)
 
 
     aircraft_init(&aircraft_control);
+    /* Take one coherent attitude sample per control iteration. */
+    static IMU_data_t control_imu;
+    aircraft_control.IMU_data = &control_imu;
 
 
     while (1)
     {
         /* 每个控制周期只取一次快照，本周期内各环使用同一组观测值和有效标志。 */
         mavlink_flow_get_snapshot(&aircraft_control.flow_data, HAL_GetTick());
-        aricraft_behaviour_mode_set(&aircraft_control);
+        if (ins_get_snapshot(&control_imu)) {
+            aricraft_behaviour_mode_set(&aircraft_control);
+        } else {
+            /* Keep the PWM stopped until a valid attitude is available. */
+            aircraft_control.aircraft_behaviour = Aircraft_ZERO_FORCE;
+            aircraft_control.last_aircraft_behaviour = Aircraft_ZERO_FORCE;
+        }
         aricraft_fly_ctrl(&aircraft_control);
         Flow_Record_Control(&aircraft_control);
 
@@ -989,8 +1007,8 @@ static void Motor_Output_Write( aircraft_control_t *aircraft_fly_ctrl)
     left_pwm_offset =   Motor_Left_CmdToPwm( aircraft_fly_ctrl ->motor_left_out);
     right_pwm_offset =  Motor_Right_CmdToPwm( aircraft_fly_ctrl ->motor_right_out);
 
-    left_motor_pwm =   (int32_t)(  MOTOR_PWM_BASE +  left_pwm_offset);
-    right_motor_pwm =  (int32_t)(  MOTOR_PWM_BASE +   right_pwm_offset);
+    left_motor_pwm =   (int32_t)(  MOTOR_PWM_BASE +  left_pwm_offset + LEFT_MOTOR_PWM_OFFSET);
+    right_motor_pwm =  (int32_t)(  MOTOR_PWM_BASE +   right_pwm_offset + RIGHT_MOTOR_PWM_OFFSET);
     left_motor_pwm =   (int32_t)num_limit(   left_motor_pwm,  1000,  1900);
     right_motor_pwm =  (int32_t)num_limit(   right_motor_pwm, 1000,  1900);
 
@@ -1105,8 +1123,8 @@ static void Flow_Apply_PC_Target(const PC_Data_t *pc, float *x, float *y)
 /* ==================== 状态机模式设置  ====================== */
 /* ========================================================== */
 
-/* 切入控速模式时重置高度跟踪；从飞行模式切入时，用左右电机指令的均值衔接推力。 */
-static void Flow_Run_Enter(const aircraft_control_t *aircraft)
+/* 只在切入光流模式时调用。油门与模式开关来自同一帧遥控数据。 */
+static void Flow_Run_Enter(const aircraft_control_t *aircraft, float throttle)
 {
     PID_clear(&PID_flow_vx);
     PID_clear(&PID_flow_vy);
@@ -1117,12 +1135,19 @@ static void Flow_Run_Enter(const aircraft_control_t *aircraft)
     flow_run.target_height_m = FLOW_RUN_TARGET_HEIGHT_M;
     flow_run.tracking_height = false;
     flow_run.tick_ms = HAL_GetTick();
-    flow_run.thrust = 0.0f;
-    if (aircraft->last_aircraft_behaviour == Aircraft_RUN ||
-        aircraft->last_aircraft_behaviour == Aircraft_Auto ||
-        aircraft->last_aircraft_behaviour == Aircraft_RUN_ADRC) 
-	{
-        flow_run.thrust = (float)num_limit(   (aircraft->motor_left_out + aircraft->motor_right_out) * 0.5f, 0.0f, FLOW_RUN_THRUST_MAX);
+    flow_run.run_hover_pending = aircraft->last_aircraft_behaviour == Aircraft_RUN;
+    flow_run.run_hover_thrust = 0.0f;
+    if (flow_run.run_hover_pending) {
+        /* 与 RUN 使用相同的油门比例，避免横滚差速、配平和电机限幅影响悬停基准。 */
+        flow_run.run_hover_thrust = (float)num_limit(throttle * RUN_THROTTLE_SCALE,
+                                                      0.0f, FLOW_RUN_THRUST_MAX);
+        flow_run.thrust = flow_run.run_hover_thrust;
+    } else if (aircraft->last_aircraft_behaviour == Aircraft_Auto ||
+               aircraft->last_aircraft_behaviour == Aircraft_RUN_ADRC) {
+        float mean = (aircraft->motor_left_out + aircraft->motor_right_out) * 0.5f;
+        flow_run.thrust = (float)num_limit(mean, 0.0f, FLOW_RUN_THRUST_MAX);
+    } else {
+        flow_run.thrust = 0.0f;
     }
 }
 
@@ -1132,7 +1157,10 @@ static void Flow_Run_Update_Height(const OpticalFlow_Data_t *flow, uint32_t elap
     uint32_t sample_ms = flow->height_update_ms - flow_run.sample_ms;
     if (!flow_run.tracking_height || elapsed_ms > FLOW_TIMEOUT_MS || sample_ms > FLOW_TIMEOUT_MS) {
         PID_clear(&PID_flow_height);
-        PID_flow_height.Iout = flow_run.thrust;  /* 零速度误差时衔接上一周期的推力 */
+        /* 积分初值已包含悬停推力。后续测距恢复时继续衔接限速后的当前推力。 */
+        PID_flow_height.Iout = flow_run.run_hover_pending ? flow_run.run_hover_thrust
+                                                         : flow_run.thrust;
+        flow_run.run_hover_pending = false;
         flow_run.vz_mps = 0.0f;
         flow_run.tracking_height = true;
     } else if (sample_ms >= FLOW_RUN_VZ_SAMPLE_MIN_MS) {
@@ -1158,7 +1186,7 @@ static float Flow_Run_Thrust(const OpticalFlow_Data_t *flow, float throttle)
     uint32_t elapsed_ms = now - flow_run.tick_ms;
     float dt = (float)num_limit(elapsed_ms, 0, FLOW_RUN_DT_MAX_MS) * 0.001f;
     float step = FLOW_RUN_THRUST_SLEW * dt;
-    float requested = throttle * FLOW_RUN_MANUAL_SCALE;  /* 测距失效时回到普通 RUN 的油门映射 */
+    float requested = throttle * FLOW_RUN_MANUAL_SCALE;  /* 测距失效时沿用独立的手动回退比例 */
     flow_run.tick_ms = now;
 
     if (flow->height_valid) {
@@ -1191,6 +1219,12 @@ static float Flow_Run_Thrust(const OpticalFlow_Data_t *flow, float throttle)
     return flow_run.thrust;
 }
 
+/* 静止学习与停机共用输出限制和重新起飞时的航向锁定。 */
+static bool Aircraft_Is_Stopped(aircraft_behaviour_e mode)
+{
+    return mode == Aircraft_ZERO_FORCE || mode == Aircraft_IMU_LEARN;
+}
+
 void aricraft_behaviour_mode_set(
     aircraft_control_t *aircraft_mode_set)
 {
@@ -1198,6 +1232,7 @@ void aricraft_behaviour_mode_set(
     uint8_t switch_b = aircraft_mode_set->remote_data->B;
     uint8_t switch_c = aircraft_mode_set->remote_data->C;
     uint8_t switch_e = aircraft_mode_set->remote_data->E;
+    float throttle = aircraft_mode_set->remote_data->Left_Y;
     taskEXIT_CRITICAL();
 
     /*
@@ -1235,7 +1270,7 @@ void aricraft_behaviour_mode_set(
     {
         aircraft_mode_set->aircraft_behaviour = Aircraft_FLOW_RUN;
         if (aircraft_mode_set->last_aircraft_behaviour != Aircraft_FLOW_RUN) {
-            Flow_Run_Enter(aircraft_mode_set);
+            Flow_Run_Enter(aircraft_mode_set, throttle);
         }
     }
 
@@ -1280,14 +1315,14 @@ void aricraft_behaviour_mode_set(
 
     /*
      * B=2 C=1
-     * Roll 外环调试
+     * 静止学习陀螺仪剩余零偏，保留光流模式原有的拨杆优先级。
      */
     else if (
         switch_b == 2 &&
         switch_c == 1)
     {
         aircraft_mode_set->aircraft_behaviour =
-            Aircraft_OutRing_R;
+            Aircraft_IMU_LEARN;
     }
 
     else
@@ -1377,8 +1412,7 @@ void aricraft_behaviour_mode_set(
                 Aircraft_RUN_ADRC
         )
         &&
-        aircraft_mode_set->last_aircraft_behaviour ==
-            Aircraft_ZERO_FORCE)
+        Aircraft_Is_Stopped(aircraft_mode_set->last_aircraft_behaviour))
     {
         /*
          * 锁定当前 Yaw。
@@ -1389,16 +1423,11 @@ void aricraft_behaviour_mode_set(
             ->INS_angle[0];
 
 
-        /*
-         * 高度零点。
-         */
-        altitude_bias =
-            spl06_inst.filtered_altitude;
-
-
-        SPL06_Calibrate_Reference(
-            &spl06_inst,
-            0.0f);
+#if BSP_ENABLE_SPL06
+        /* 设置气压高度零点。 */
+        altitude_bias = spl06_inst.filtered_altitude;
+        SPL06_Calibrate_Reference(&spl06_inst, 0.0f);
+#endif
 
 
         /*
@@ -1438,42 +1467,21 @@ void aricraft_fly_ctrl(
     /* ===================== 安全停机 ======================== */
     /* ====================================================== */
 
-    if (
-        aircraft_fly_ctrl->aircraft_behaviour ==
-        Aircraft_ZERO_FORCE)
+    imu_learning_set_enabled(aircraft_fly_ctrl->aircraft_behaviour == Aircraft_IMU_LEARN);
+    if (Aircraft_Is_Stopped(aircraft_fly_ctrl->aircraft_behaviour))
     {
-         /*
-         * 安全模式下强制取消翻滚。
-         */
         flip_state = FLIP_IDLE;
         flip_accum_angle = 0.0f;
         flip_base_cmd = 0.0f;
-		
-		
-		
-		
-		/* 电机最低 */
-        __HAL_TIM_SetCompare(
-            &htim3,
-            TIM_CHANNEL_3,
-            1000);
 
-        __HAL_TIM_SetCompare(
-            &htim3,
-            TIM_CHANNEL_4,
-            1000);
-
-
-        /* 舵机回中 */
-        __HAL_TIM_SetCompare(
-            &htim5,
-            TIM_CHANNEL_1,
-            900);
-
-        __HAL_TIM_SetCompare(
-            &htim5,
-            TIM_CHANNEL_2,
-            900);
+        /* 停机与学习均直接写入安全脉宽，绕过油门、混控和左右偏置。 */
+        aircraft_fly_ctrl->motor_left_out = aircraft_fly_ctrl->motor_right_out = 0.0f;
+        aircraft_fly_ctrl->servo_left_out = aircraft_fly_ctrl->servo_right_out = 900.0f;
+        left_motor_pwm = right_motor_pwm = 1000;
+        __HAL_TIM_SetCompare(&htim3, TIM_CHANNEL_3, 1000);
+        __HAL_TIM_SetCompare(&htim3, TIM_CHANNEL_4, 1000);
+        __HAL_TIM_SetCompare(&htim5, TIM_CHANNEL_1, 900);
+        __HAL_TIM_SetCompare(&htim5, TIM_CHANNEL_2, 900);
     }
 
 
@@ -1499,23 +1507,6 @@ void aricraft_fly_ctrl(
         if ( aircraft_fly_ctrl->remote_data->F == 2)
         {
             PID_rate_pitch.Kp =   0.05f *   aircraft_fly_ctrl   ->remote_data   ->Left_Y;
-        }
-    }
-
-
-    /* ====================================================== */
-    /* ==================== Roll 外环调试 =================== */
-    /* ====================================================== */
-
-    else if ( aircraft_fly_ctrl->aircraft_behaviour ==  Aircraft_OutRing_R)
-    {
-        if (    aircraft_fly_ctrl->remote_data->F == 2)    
-			{
-            PID_control_roll.Kp =
-                0.05f *
-                aircraft_fly_ctrl
-                ->remote_data
-                ->Left_Y;
         }
     }
 
@@ -2211,6 +2202,7 @@ if (
             /* ================= 气压高度环预留 ============== */
             /* ============================================== */
 
+#if BSP_ENABLE_SPL06
             altitude =spl06_inst.filtered_altitude -altitude_bias;
             PID_calc(&PID_control_altitude,altitude,altitude_aim);
             PID_control_altitude.out =(float)num_limit(PID_control_altitude.out,-50.0f,100.0f);
@@ -2219,6 +2211,7 @@ if (
             else   {altitude_motor =PID_control_altitude.out * 100.0f; }
 
             /** 当前 altitude_motor  * 尚未叠加到电机输出。*/
+#endif
             /* ============================================== */
             /* ================= 最终电机 PWM ================ */
             /* ============================================== */
