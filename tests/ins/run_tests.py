@@ -15,7 +15,7 @@ def build(work, mode_test=False):
     includes = [TEST / 'stubs', TEST.parent / 'imu/stubs', ROOT / 'bsp/imu',
                 ROOT / 'bsp', ROOT / 'algorithm', ROOT / 'Core/Inc']
     sources = [TEST / 'test_ins.c', ROOT / 'application/biquad_filter.c',
-               ROOT / 'application/imu_learning.c']
+               ROOT / 'application/imu_learning.c', ROOT / 'application/madgwick_gain.c']
     if mode_test:
         includes += [TEST / 'stubs/common', ROOT / 'application']
         sources = [TEST / 'test_mode.c', ROOT / 'application/Aircraft_ctrl_task.c',
@@ -49,4 +49,5 @@ if __name__ == '__main__':
             # A fresh process models a cold boot and resets the static fusion state.
             subprocess.run([binary, sensor], cwd=temp, check=True, timeout=5)
             subprocess.run([binary, sensor, 'learn'], cwd=temp, check=True, timeout=10)
+            subprocess.run([binary, sensor, 'adaptive'], cwd=temp, check=True, timeout=10)
         subprocess.run([build(Path(temp), mode_test=True)], cwd=temp, check=True, timeout=5)

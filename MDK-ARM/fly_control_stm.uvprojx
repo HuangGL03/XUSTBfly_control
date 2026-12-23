@@ -1774,6 +1774,11 @@
               <FilePath>..\application\imu_learning.c</FilePath>
             </File>
             <File>
+              <FileName>madgwick_gain.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\madgwick_gain.c</FilePath>
+            </File>
+            <File>
               <FileName>flow_rx.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\application\flow_rx.c</FilePath>

@@ -2,7 +2,7 @@
 
 基于 **STM32H743VIH6** 和 **FreeRTOS** 的双电机扑翼飞行器控制固件。上电时按 **BMI088 → ICM45686 → ICM42688P** 的顺序选择第一颗初始化成功的 IMU。飞控通过下视光流与测距模块估计水平速度和离地高度，通过 MAVLink 接收遥控器及上位机指令，并回传航向角和心跳。
 
-[编译与上电检查](#编译与上电检查) · [遥控开关](#飞行模式与控制) · [静止学习](#静止学习) · [IMU 接线与标定](docs/imu-migration.md) · [调试参数](#主要调试参数) · [主机测试](#主机测试)
+[编译与上电检查](#编译与上电检查) · [遥控开关](#飞行模式与控制) · [静止学习](#静止学习) · [自适应 Madgwick](docs/imu-migration.md#自适应-madgwick) · [IMU 接线与标定](docs/imu-migration.md) · [调试参数](#主要调试参数) · [主机测试](#主机测试)
 
 > **首次上电请断开电机动力，遥控器置于 B=0、C=0。** 进入静止学习档会停机。若当前已在光流模式，B=2、C=1 会保持光流，必须先切回停机才能按下文步骤开始学习。
 
@@ -101,7 +101,7 @@ TIM3 和 TIM5 的 PWM 周期均为 20 ms。正常控制时，代码将电机指�
 | `g_imu_learning.bias_dps` | 机体系 X、Y、Z 轴学到的剩余零偏，单位 °/s。手填表采用板子坐标系和 rad/s，不能直接照抄 |
 | `imu_data.INS_gyro[1]` / `g_yaw` | 观察静止时偏航轴角速度的均值和连续一分钟的航向变化 |
 
-[静止学习模块](application/imu_learning.c)仅在学习档使用角速度、加速度模长和方向变化判断机体是否静止。各飞行模式沿用原 Madgwick 修正方式。学习不会清零当前航向，缓慢匀速偏航可能被当作零偏，学习时请将机体固定。
+[静止学习模块](application/imu_learning.c)仅在学习档使用角速度、加速度模长和方向变化判断机体是否静止。学习不会清零当前航向，缓慢匀速偏航可能被当作零偏，学习时请将机体固定。
 
 ### 姿态解算
 
@@ -110,6 +110,16 @@ TIM3 和 TIM5 的 PWM 周期均为 20 ms。正常控制时，代码将电机指�
 BMI088 的固定偏航补偿已关闭。[INS_task.c](application/INS_task.c) 中的 `INS_BMI_YAW_STEP_DEG=0.0f` 会跳过原来每 115 ms 增加 0.005° 的修正。这个开关独立于手动标定和静止学习。
 
 INS 将统一输出转换到原控制器使用的轴序和单位，通过 10 Hz 二阶低通后调用原 Madgwick 算法。ICM45686 按 800 Hz 配置滤波，其他型号按 1000 Hz。积分步长取实际采样时间差，重复帧不重复积分。飞控姿态和角速度分别使用 °、°/s，光流与航向遥测使用 rad、rad/s，通过临界区复制完整快照。
+
+**自适应 Madgwick 默认关闭。** 三款 IMU 共用 [madgwick_gain.c](application/madgwick_gain.c) 中的 `g_madgwick_adaptive_enable`。保持 `0` 使用原固定增益 `beta = 0.1f`。在断开电机动力的台架上，可用 Keil Watch 写入 `1`，观察 `g_madgwick_debug.confidence` 和 `g_madgwick_debug.beta_used`。写回 `0` 后下一帧恢复固定增益，复位后恢复源码初始值。
+
+开启后，各模式按加速度模长、重力方向误差和振动量调整加速度修正力度。该开关独立于静止学习，不能提供绝对航向参考。参数尚未实机整定，详见[阈值、恢复条件和 Watch 变量](docs/imu-migration.md#自适应-madgwick)。
+
+| Keil Watch 变量 | 用途 |
+| --- | --- |
+| `g_madgwick_adaptive_enable` | `0` 关闭，`1` 开启 |
+| `g_madgwick_debug.beta_used` / `confidence` | 当前修正增益和权重 |
+| `g_madgwick_debug.direction_error_deg` / `vibration_rms_g` | 重力方向误差和加速度波动量 |
 
 每台样机可手填悬停姿态零点。记录平稳悬停时的 `g_pitch` 和 `g_roll`（°），落地停机后在 Keil Watch 分别填入 `g_hover_pitch_zero_deg` 和 `g_hover_roll_zero_deg`。控制姿态用解算角减去对应零点，光流测距投影采用原安装基准。Watch 修改只在本次运行有效，将实测值填入源码中的变量初始值可在重新编译烧录后保留。 [悬停零点变量](application/INS_task.c)
 
@@ -189,6 +199,7 @@ INS 将统一输出转换到原控制器使用的轴序和单位，通过 10 Hz 
 | `LEFT_MOTOR_PWM_OFFSET` / `RIGHT_MOTOR_PWM_OFFSET` | 左 +50 μs，右 0 μs | [Aircraft_ctrl_task.c](application/Aircraft_ctrl_task.c) |
 | `g_hover_pitch_zero_deg` / `g_hover_roll_zero_deg` | 俯仰 1.1°，横滚 2.1° | [INS_task.c](application/INS_task.c) |
 | `LEARN_HOLD_US` / `LEARN_TIME_CONSTANT_S` | 连续静止 3 秒，学习时间常数 8 秒 | [imu_learning.c](application/imu_learning.c) |
+| `g_madgwick_adaptive_enable` | 0 固定增益，1 自适应增益 | [madgwick_gain.c](application/madgwick_gain.c) |
 
 两个电机的偏置在各自的 PWM 映射后相加，最终限幅到 1000–1900 μs。停机和静止学习档直接输出 1000 μs，绕过偏置。换机前请先核对左右电机偏置和悬停零点。
 
@@ -242,7 +253,7 @@ py -3 tests/ins/run_tests.py
 ```
 
 - [IMU 驱动测试](tests/imu/test_imu.c)覆盖芯片识别、初始化回退、数据解码、DMA、轮询与标定。
-- [INS 测试](tests/ins/test_ins.c)覆盖三款芯片的轴序、采样时间、静止学习、中断与冻结。
+- [INS 测试](tests/ins/test_ins.c)覆盖三款芯片的轴序、采样时间、静止学习、中断与冻结，以及自适应开关、加速度干扰、振动和倾斜恢复。
 - [模式切换测试](tests/ins/test_mode.c)检查学习档四路 PWM、退出后航向锁定、光流保持及俯仰调试等分支。
 
 以上测试使用模拟输入。实机仍需核对传感器方向、静止漂移和执行器输出。

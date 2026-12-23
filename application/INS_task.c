@@ -11,6 +11,7 @@
 #include "imu_api.h"
 #include "imu_calib.h"
 #include "imu_learning.h"
+#include "madgwick_gain.h"
 #include "cmsis_os.h"
 #include "i2c.h"
 #include "spl06.h"
@@ -32,7 +33,7 @@ volatile ImuData g_imu_live;
 volatile uint8_t g_imu_init_ok;
 volatile uint32_t g_imu_loop_count;
 
-volatile float beta = 0.1f;
+volatile float beta = 0.1f; /* Base gain. Optional g_madgwick_adaptive_enable in madgwick_gain.c. */
 volatile float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
 float g_roll, g_pitch, g_yaw;
 /* In Keil Watch, enter the g_pitch and g_roll readings at steady hover. */
@@ -58,7 +59,7 @@ static float InvSqrt(float x)
 }
 
 static void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float ay, float az,
-                                  float deltat)
+                                  float deltat, float correction_gain)
 {
     float recipNorm;
     float s0, s1, s2, s3;
@@ -72,7 +73,7 @@ static void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float 
     qDot4 = 0.5f * (q0 * gz + q1 * gy - q2 * gx);
 
     // 仅在加速度有效时才进行修正 (防止除以0)
-    if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
+    if (correction_gain != 0.0f && (ax != 0.0f || ay != 0.0f || az != 0.0f)) {
         // 归一化加速度计读数
         recipNorm = InvSqrt(ax * ax + ay * ay + az * az);
         ax *= recipNorm;
@@ -110,10 +111,10 @@ static void MadgwickAHRSupdateIMU(float gx, float gy, float gz, float ax, float 
         s3 *= recipNorm;
 
         // 应用修正 (用梯度减去陀螺仪漂移)
-        qDot1 -= beta * s0;
-        qDot2 -= beta * s1;
-        qDot3 -= beta * s2;
-        qDot4 -= beta * s3;
+        qDot1 -= correction_gain * s0;
+        qDot2 -= correction_gain * s1;
+        qDot3 -= correction_gain * s2;
+        qDot4 -= correction_gain * s3;
     }
 
     // 积分四元数导数
@@ -177,6 +178,7 @@ static void ins_filter_init(float sample_hz)
 {
     nominal_dt = 1.0f / sample_hz;
     have_previous = false;
+    madgwick_gain_reset();
     for (unsigned i = 0; i < 3; ++i) {
         BiquadFilter_Setup(&gyro_filter[i], sample_hz, 10.0f);
         BiquadFilter_Setup(&accel_filter[i], sample_hz, 10.0f);
@@ -186,6 +188,7 @@ static void ins_filter_init(float sample_hz)
 static void invalidate_attitude(void)
 {
     imu_learning_interrupt();
+    madgwick_gain_reset();
     taskENTER_CRITICAL();
     imu_data.IMU_init_flag = false;
     flow_attitude.valid = false;
@@ -222,8 +225,10 @@ static bool ins_process_sample(const ImuData *sample)
     uint32_t delta_us = sample->timestamp - previous_us;
     const uint32_t age_us = (uint32_t)bsp_time_us() - sample->timestamp;
     if (have_previous && delta_us == 0U) {
-        if (age_us > INS_MAX_INTEGRATION_GAP_US)
+        if (age_us > INS_MAX_INTEGRATION_GAP_US) {
             imu_learning_interrupt();
+            madgwick_gain_reset();
+        }
         return false;
     }
     for (unsigned i = 0; i < 3; ++i) {
@@ -234,11 +239,11 @@ static bool ins_process_sample(const ImuData *sample)
     }
     /* Integrate one nominal interval when the sensor resumes after a long gap. */
     float dt = nominal_dt;
-    uint32_t learning_interval_us = 0U;
+    uint32_t continuous_us = 0U;
     if (have_previous && delta_us <= INS_MAX_INTEGRATION_GAP_US) {
         dt = delta_us * 1.0e-6f;
         if (age_us <= INS_MAX_INTEGRATION_GAP_US)
-            learning_interval_us = delta_us;
+            continuous_us = delta_us;
     }
     previous_us = sample->timestamp;
     have_previous = true;
@@ -248,7 +253,7 @@ static bool ins_process_sample(const ImuData *sample)
     float body_dps[3];
     for (unsigned i = 0; i < 3; ++i)
         body_dps[i] = sample->gyro[i] * (180.0f / INS_PI_F);
-    imu_learning_correct(body_dps, accel, previous_quat, learning_interval_us);
+    imu_learning_correct(body_dps, accel, previous_quat, continuous_us);
     const float gyro_dps[3] = {body_dps[1], body_dps[2], body_dps[0]};
     IMU_data_t next = {0};
     next.alpha = 0.98f;
@@ -279,7 +284,10 @@ static bool ins_process_sample(const ImuData *sample)
     const float gx = -next.INS_gyro[2] * to_rad;
     const float gy = -next.INS_gyro[0] * to_rad;
     const float gz = next.INS_gyro[1] * to_rad;
-    MadgwickAHRSupdateIMU(gx, gy, gz, next.INS_accel[0], next.INS_accel[1], next.INS_accel[2], dt);
+    const float gain = madgwick_gain_update(beta, accel, next.INS_accel, previous_quat,
+                                            continuous_us ? dt : 0.0f);
+    MadgwickAHRSupdateIMU(gx, gy, gz, next.INS_accel[0], next.INS_accel[1], next.INS_accel[2],
+                          dt, gain);
     compensate_bmi_yaw(now);
     update_euler();
     if (!isfinite(g_roll) || !isfinite(g_pitch) || !isfinite(g_yaw)) {

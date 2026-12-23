@@ -288,6 +288,119 @@ static void check_learning(unsigned hz, uint32_t period)
            hz, drift);
 }
 
+static void repeat_sample(ImuData *sample, uint32_t period, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        submit(sample, period);
+}
+
+static void check_adaptive(unsigned hz, uint32_t period)
+{
+    const float g = 9.80665f;
+    ImuData s = {.accel = {0, 0, g}};
+    assert(g_madgwick_adaptive_enable == 0U && beta == 0.1f);
+    repeat_sample(&s, period, 2U * hz);
+    s.accel[0] = 0.2f * g;
+    repeat_sample(&s, period, hz / 2U);
+    const float fixed_error = fabsf(g_pitch);
+    assert(fixed_error > 5.0f && g_madgwick_debug.beta_used == beta);
+    s.accel[0] = 0.0f;
+    repeat_sample(&s, period, 2U * hz);
+    close_to(g_pitch, 0.0f, 0.02f);
+
+    /* Repeat a horizontal pulse whose magnitude alone looks like gravity. */
+    g_madgwick_adaptive_enable = 1U;
+    repeat_sample(&s, period, 2U * hz);
+    close_to(g_madgwick_debug.confidence, 1.0f, 0.001f);
+    s.accel[0] = 0.2f * g;
+    repeat_sample(&s, period, hz / 2U);
+    const float adaptive_error = fabsf(g_pitch);
+    close_to(g_madgwick_debug.accel_norm_g, 1.0198f, 0.001f);
+    assert(g_madgwick_debug.direction_error_deg > 8.0f);
+    assert(g_madgwick_debug.vibration_rms_g < 0.03f);
+    assert(adaptive_error < 0.55f * fixed_error);
+    assert(g_madgwick_debug.beta_used == beta * g_madgwick_debug.confidence);
+    s.accel[0] = 0.0f;
+    repeat_sample(&s, period, 2U * hz);
+    close_to(g_pitch, 0.0f, 0.02f);
+
+    /* Magnitude rejection, then a Watch change back to the current base gain. */
+    s.accel[2] = 1.3f * g;
+    repeat_sample(&s, period, hz);
+    assert(g_madgwick_debug.vibration_rms_g < 0.03f);
+    assert(g_madgwick_debug.beta_used == 0.0f && beta == 0.1f);
+    beta = 0.07f;
+    g_madgwick_adaptive_enable = 0U;
+    submit(&s, period);
+    assert(g_madgwick_debug.beta_used == beta && g_madgwick_debug.confidence == 1.0f);
+    beta = 0.1f;
+    s.accel[2] = g;
+    repeat_sample(&s, period, hz);
+    g_madgwick_adaptive_enable = 1U;
+    submit(&s, period);
+    assert(g_madgwick_debug.confidence > 0.0f && g_madgwick_debug.confidence < 0.01f);
+    repeat_sample(&s, period, 2U * hz);
+
+    /* Alternating vibration cancels in the low-pass. Gyro integration continues. */
+    const float yaw_before = g_yaw;
+    s.gyro[2] = 0.1f;
+    for (unsigned i = 0; i < hz; ++i) {
+        s.accel[1] = (i & 1U ? 0.25f : -0.25f) * g;
+        submit(&s, period);
+    }
+    close_to(g_madgwick_debug.accel_norm_g, 1.0f, 0.001f);
+    assert(g_madgwick_debug.direction_error_deg < 1.0f);
+    assert(g_madgwick_debug.vibration_rms_g > 0.24f && g_madgwick_debug.beta_used == 0.0f);
+    close_to(g_yaw - yaw_before, 5.6f, 0.05f);
+    close_to(flow_attitude.gyro_rads[2], 0.1f, 0.0001f);
+    s = (ImuData){0};
+    repeat_sample(&s, period, hz);
+    assert(g_madgwick_debug.beta_used == 0.0f && isfinite(g_madgwick_debug.direction_error_deg));
+    s.accel[2] = g;
+    repeat_sample(&s, period, hz / 3U);
+    assert(g_madgwick_debug.confidence > 0.0f && g_madgwick_debug.confidence < 0.8f);
+    repeat_sample(&s, period, 2U * hz);
+    close_to(g_madgwick_debug.confidence, 1.0f, 0.001f);
+
+    /* Large tilt must be able to converge again after a sustained quiet interval.
+     * No credit for duplicate frames or samples missing across a gap. */
+    s.accel[1] = -0.6f * g;
+    s.accel[2] = 0.8f * g;
+    repeat_sample(&s, period, 2U * hz);
+    const float mismatch = g_madgwick_debug.mismatch_s;
+    assert(mismatch > 1.0f && g_madgwick_debug.beta_used == 0.0f);
+    assert(!ins_process_sample(&s) && g_madgwick_debug.mismatch_s == mismatch);
+    submit(&s, 20000U);
+    assert(g_madgwick_debug.mismatch_s == 0.0f && g_madgwick_debug.beta_used == 0.0f);
+    repeat_sample(&s, period, 2U * hz);
+    assert(g_madgwick_debug.beta_used == 0.0f);
+    repeat_sample(&s, period, 6U * hz);
+    close_to(g_roll, 36.87f, 0.1f);
+    close_to(g_madgwick_debug.confidence, 1.0f, 0.001f);
+    assert(!g_imu_learning.enabled && beta == 0.1f);
+
+    /* Learning still needs explicit permission. The adaptive switch must
+     * neither enable learning nor erase a frozen estimate. */
+    s.gyro[2] = 0.001f;
+    imu_learning_set_enabled(true);
+    repeat_sample(&s, period, 5U * hz);
+    assert(g_imu_learning.stationary && g_imu_learning.bias_dps[2] > 0.0f);
+    imu_learning_set_enabled(false);
+    const float frozen = g_imu_learning.bias_dps[2];
+    s.accel[0] = NAN;
+    s.timestamp = (uint32_t)(now_us += period);
+    assert(!ins_process_sample(&s) && !imu_data.IMU_init_flag);
+    assert(g_madgwick_debug.confidence == 0.0f);
+    s.accel[0] = 0.0f;
+    submit(&s, period);
+    assert(g_madgwick_debug.confidence < 0.01f && imu_data.IMU_init_flag);
+    g_madgwick_adaptive_enable = 0U;
+    submit(&s, period);
+    assert(g_imu_learning.bias_dps[2] == frozen && g_madgwick_debug.beta_used == beta);
+    printf("PASS: %u Hz, 0.2 g pulse for 0.5 s, pitch error %.3f fixed / %.3f adaptive deg, "
+           "vibration, gyro, toggling, tilt recovery\n", hz, fixed_error, adaptive_error);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 || argc == 3);
@@ -306,8 +419,12 @@ int main(int argc, char **argv)
     FlowAttitude_t flow;
     assert(!ins_get_snapshot(&pid) && !ins_get_flow_attitude(&flow));
     if (argc == 3) {
-        assert(!strcmp(argv[2], "learn"));
-        check_learning(hz, period);
+        if (!strcmp(argv[2], "learn"))
+            check_learning(hz, period);
+        else if (!strcmp(argv[2], "adaptive"))
+            check_adaptive(hz, period);
+        else
+            return EXIT_FAILURE;
         return 0;
     }
     check_timing(hz, period);
