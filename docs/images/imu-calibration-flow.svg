@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="260" viewBox="0 0 1020 260" role="img" aria-labelledby="title desc">
+  <title id="title">固定零偏校准流程</title>
+  <desc id="desc">临时启用选中型号的上电采样，记录有效的板子系零偏，写入对应表，关闭上电采样后重新烧录。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#087f8c"/>
+    </marker>
+  </defs>
+  <g font-family="Arial, 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect width="1020" height="260" rx="18" fill="#f2f6fa"/>
+    <text x="26" y="40" font-size="24" font-weight="700" fill="#172b4d">固定零偏校准流程</text>
+    <g fill="#fff" stroke="#cbd8e4" stroke-width="1.5">
+      <rect x="24" y="61" width="230" height="139" rx="13"/>
+      <rect x="272" y="61" width="230" height="139" rx="13"/>
+      <rect x="520" y="61" width="230" height="139" rx="13"/>
+      <rect x="768" y="61" width="228" height="139" rx="13"/>
+    </g>
+    <g fill="none" stroke="#087f8c" stroke-width="2.5" marker-end="url(#arrow)">
+      <path d="M256 130 H269"/>
+      <path d="M504 130 H517"/>
+      <path d="M752 130 H765"/>
+    </g>
+    <g fill="#087f8c">
+      <circle cx="51" cy="91" r="16"/><circle cx="299" cy="91" r="16"/>
+      <circle cx="547" cy="91" r="16"/><circle cx="795" cy="91" r="16"/>
+    </g>
+    <g fill="#fff" font-size="14" font-weight="700" text-anchor="middle">
+      <text x="51" y="96">1</text><text x="299" y="96">2</text>
+      <text x="547" y="96">3</text><text x="795" y="96">4</text>
+    </g>
+    <g fill="#172b4d" font-size="18" font-weight="700">
+      <text x="77" y="97">临时采样</text><text x="325" y="97">记录零偏</text>
+      <text x="573" y="97">写入源码</text><text x="821" y="97">恢复固定值</text>
+    </g>
+    <g fill="#42566d" font-size="14">
+      <text x="39" y="132">对应启动开关设为 1</text>
+      <text x="39" y="154">编译并烧录，机体静止</text>
+      <text x="287" y="132">Watch 查看 g_imu_bias</text>
+      <text x="287" y="154">确认 valid = 1</text>
+      <text x="535" y="132">填写对应 s_stored_bias</text>
+      <text x="535" y="154">板子系，单位保持不变</text>
+      <text x="783" y="132">启动开关改回 0</text>
+      <text x="783" y="154">重新编译烧录并检查</text>
+    </g>
+    <text x="26" y="233" font-size="14" fill="#42566d">采样失败或未选中目标 IMU 时，先检查状态，勿写入未经确认的数值。</text>
+  </g>
+</svg>

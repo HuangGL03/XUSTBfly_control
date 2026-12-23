@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="290" viewBox="0 0 1040 290" role="img" aria-labelledby="title desc">
+  <title id="title">BMI088 兼容调试字段到零偏表的换算示例</title>
+  <desc id="desc">示例中陀螺调试值一、二、负三换为板子系一、负二、三乘陀螺比例。加速度调试值十、二十、负三十换为负二十、三十、十乘加速度比例。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#087f8c"/>
+    </marker>
+  </defs>
+  <g font-family="Arial, 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect width="1040" height="290" rx="18" fill="#f2f6fa"/>
+    <text x="26" y="40" font-size="24" font-weight="700" fill="#172b4d">BMI088 旧版调试字段换算</text>
+    <text x="26" y="64" font-size="14" fill="#42566d">示例数值仅用于说明轴序和符号</text>
+    <rect x="24" y="82" width="386" height="180" rx="13" fill="#fff" stroke="#cbd8e4"/>
+    <rect x="630" y="82" width="386" height="180" rx="13" fill="#fff" stroke="#cbd8e4"/>
+    <text x="43" y="113" font-size="18" font-weight="700" fill="#172b4d">imu_data 中的兼容字段</text>
+    <text x="649" y="113" font-size="18" font-weight="700" fill="#172b4d">板子系零偏表</text>
+    <g font-family="Consolas, 'Courier New', monospace" font-size="16" fill="#215573">
+      <text x="43" y="151">gyro_offset  [1, 2, -3]</text>
+      <text x="43" y="191">accel_offset [10, 20, -30]</text>
+      <text x="649" y="151">gyro  [1, -2, 3]</text>
+      <text x="649" y="172">      × BMI_GYRO_UNIT</text>
+      <text x="649" y="209">accel [-20, 30, 10]</text>
+      <text x="649" y="230">      × BMI_ACCEL_UNIT</text>
+    </g>
+    <g stroke="#087f8c" stroke-width="2.5" fill="none" marker-end="url(#arrow)">
+      <path d="M420 151 H615"/>
+      <path d="M420 210 H615"/>
+    </g>
+    <g font-size="14" fill="#075d67" text-anchor="middle">
+      <text x="520" y="142">恢复陀螺符号</text>
+      <text x="520" y="201">调整加速度轴序</text>
+    </g>
+    <text x="43" y="239" font-size="14" fill="#42566d">兼容显示值，按源码中的比例缩放</text>
+  </g>
+</svg>

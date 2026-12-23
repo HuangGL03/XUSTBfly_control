@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="380" viewBox="0 0 1000 380" role="img" aria-labelledby="title desc">
+  <title id="title">IMU 校准台架示意</title>
+  <desc id="desc">飞行器机体水平放在支架上，飞控板保持原竖装方向。断开电机动力并固定机体。</desc>
+  <defs>
+    <marker id="pointer" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#087f8c"/>
+    </marker>
+  </defs>
+  <g font-family="Arial, 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <rect width="1000" height="380" rx="18" fill="#f2f6fa"/>
+    <text x="26" y="40" font-size="24" font-weight="700" fill="#172b4d">台架准备</text>
+    <text x="26" y="65" font-size="15" fill="#42566d">侧视示意 · 以飞行器机体水平为准</text>
+    <rect x="24" y="86" width="578" height="268" rx="14" fill="#fff" stroke="#cbd8e4"/>
+    <rect x="620" y="86" width="356" height="268" rx="14" fill="#fff" stroke="#cbd8e4"/>
+    <path d="M70 283 H558" stroke="#42566d" stroke-width="4" stroke-linecap="round"/>
+    <path d="M86 292 H542" stroke="#9db0c2" stroke-width="2" stroke-dasharray="7 6"/>
+    <path d="M190 231 L174 281 H223 L210 231 Z M434 231 L420 281 H469 L454 231 Z" fill="#dbe5ed" stroke="#72869b" stroke-width="2"/>
+    <path d="M86 215 Q104 198 142 196 L454 196 Q493 197 525 214 L544 221 L514 233 L130 233 Q99 230 86 215 Z"
+          fill="#d8e9f2" stroke="#315770" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M139 196 L115 164 L150 177 L176 196" fill="#d8e9f2" stroke="#315770" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M213 196 L276 178 L403 180 L455 196" fill="#b9d9e7" stroke="#315770" stroke-width="2"/>
+    <rect x="302" y="155" width="17" height="43" rx="3" fill="#087f8c" stroke="#075d67" stroke-width="2"/>
+    <path d="M309 163 H312 M309 171 H312 M309 179 H312 M309 187 H312" stroke="#a8e5e3" stroke-width="2"/>
+    <path d="M322 157 L358 132 H389" fill="none" stroke="#087f8c" stroke-width="1.8" marker-start="url(#pointer)"/>
+    <text x="395" y="137" font-size="16" fill="#075d67" font-weight="700">飞控保持原安装方向</text>
+    <path d="M100 316 H526" stroke="#087f8c" stroke-width="2" marker-start="url(#pointer)" marker-end="url(#pointer)"/>
+    <text x="313" y="339" font-size="15" text-anchor="middle" fill="#075d67">水平参考线</text>
+    <g>
+      <circle cx="652" cy="127" r="16" fill="#fde3de"/>
+      <path d="M646 121 L658 133 M658 121 L646 133" stroke="#b74232" stroke-width="3" stroke-linecap="round"/>
+      <text x="682" y="124" font-size="18" font-weight="700" fill="#172b4d">断开电机动力</text>
+      <text x="682" y="145" font-size="14" fill="#42566d">仅给飞控和调试设备供电</text>
+      <path d="M638 166 H957" stroke="#e1e8ef"/>
+      <circle cx="652" cy="204" r="16" fill="#daf2ef"/>
+      <path d="M642 204 H662 M652 194 V214" stroke="#087f8c" stroke-width="2.5" stroke-linecap="round"/>
+      <text x="682" y="201" font-size="18" font-weight="700" fill="#172b4d">调平机体</text>
+      <text x="682" y="222" font-size="14" fill="#42566d">板子维持实际安装姿态</text>
+      <path d="M638 243 H957" stroke="#e1e8ef"/>
+      <circle cx="652" cy="281" r="16" fill="#daf2ef"/>
+      <path d="M644 281 L650 287 L661 275" fill="none" stroke="#087f8c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="682" y="278" font-size="18" font-weight="700" fill="#172b4d">固定并静置</text>
+      <text x="682" y="299" font-size="14" fill="#42566d">采样期间不触碰机体</text>
+    </g>
+  </g>
+</svg>

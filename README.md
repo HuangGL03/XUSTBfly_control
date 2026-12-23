@@ -2,7 +2,7 @@
 
 基于 **STM32H743VIH6** 和 **FreeRTOS** 的双电机扑翼飞行器控制固件。上电时按 **BMI088 → ICM45686 → ICM42688P** 的顺序选择第一颗初始化成功的 IMU。飞控通过下视光流与测距模块估计水平速度和离地高度，通过 MAVLink 接收遥控器及上位机指令，并回传航向角和心跳。
 
-[编译与上电检查](#编译与上电检查) · [遥控开关](#飞行模式与控制) · [静止学习](#静止学习) · [自适应 Madgwick](docs/imu-migration.md#自适应-madgwick) · [IMU 接线与标定](docs/imu-migration.md) · [调试参数](#主要调试参数) · [主机测试](#主机测试)
+[编译与上电检查](#编译与上电检查) · [遥控开关](#飞行模式与控制) · [IMU 固定零偏校准](#imu-固定零偏校准) · [静止学习](#静止学习) · [自适应 Madgwick](docs/imu-migration.md#自适应-madgwick) · [IMU 接线与标定](docs/imu-migration.md) · [调试参数](#主要调试参数) · [主机测试](#主机测试)
 
 > **首次上电请断开电机动力，遥控器置于 B=0、C=0。** 进入静止学习档会停机。若当前已在光流模式，B=2、C=1 会保持光流，必须先切回停机才能按下文步骤开始学习。
 
@@ -67,6 +67,54 @@ flowchart LR
 | TIM5 | CH2 / PA1 左舵机，CH1 / PA0 右舵机 | 舵机 PWM |
 
 TIM3 和 TIM5 的 PWM 周期均为 20 ms。正常控制时，代码将电机指令映射为 1000–1900 μs 脉宽，将左右舵机指令限制在 500–1300 μs。停机分支写入双电机 1000 μs、双舵机 900 μs。 [外设配置](fly_control_stm.ioc) · [定时器初始化](Core/Src/tim.c) · [执行器输出](application/Aircraft_ctrl_task.c)
+
+## IMU 固定零偏校准
+
+本流程用一次水平静止采样取得零偏，再手动写入源码。完成后关闭上电采样，每次启动加载固定表。三款 IMU 使用同一流程，各有独立零偏表。
+
+### 1. 准备台架
+
+![机体水平固定、飞控保持原安装方向并断开电机动力的台架示意](docs/images/imu-calibration-bench.svg)
+
+断开电机动力，仅给飞控和调试设备供电。将**飞行器机体**调平并固定，飞控板保持实际安装方向。本工程的 [BOARD_ORIENT_VERTICAL](bsp/bsp_config.h) 表示板子竖装。采样期间不要触碰机体，尽量在传感器温度稳定后复位采样。
+
+### 2. 临时采样并记录
+
+![临时开启采样、记录零偏、写入源码、关闭开关的四步流程](docs/images/imu-calibration-flow.svg)
+
+1. 在 [bsp/bsp_config.h](bsp/bsp_config.h) 中，将目标型号对应的启动开关设为 `1`。BMI088 使用 `IMU_CALIB_BMI088_ON_BOOT`，两款 ICM 共用 `IMU_CALIB_ICM_ON_BOOT`。另一个开关保持 `0`。
+2. 用 Keil 编译、烧录并运行。在 Watch 中查看 `g_imu_active_type`，确认选中目标型号。当前选择顺序为 BMI088、ICM45686、ICM42688P。
+3. 在采样完成后确认 `g_imu_bias.valid = 1`，记录 `g_imu_bias.gyro[0..2]` 和 `g_imu_bias.accel[0..2]`。若 `valid = 0`，先检查采样。若启动开关仍为 `0`，`valid = 1` 也可能表示已加载旧表。
+4. 确认采样期间机体水平静止。程序按默认 500 个新样本求均值，水平时从机体系加速度 Z 轴均值中减去 9.80665 m/s²，再转回板子系。程序检查样本数量，机体是否水平静止需要人工确认。
+
+### 3. 手动保存并恢复固定零偏
+
+将 Watch 中的六个值填入 [bsp/imu/imu_calib.c](bsp/imu/imu_calib.c) 对应的 `s_stored_bias_bmi088`、`s_stored_bias_icm45686` 或 `s_stored_bias_icm42688`。直接复制 `g_imu_bias` 的数组顺序即可，单位分别为 rad/s 和 m/s²。以下数值仅为格式示例，请换成实测值。
+
+```c
+static const imu_bias_t s_stored_bias_bmi088 = {
+    {0.0010f, -0.0020f, 0.0005f},  /* gyro，板子系 rad/s */
+    {0.0200f, -0.0300f, 0.0400f},  /* accel，板子系 m/s² */
+    1U
+};
+```
+
+将两个启动开关都改回 `0`，重新编译并烧录。复位后固件会加载对应型号的固定表。Watch 中临时修改的 RAM 值不会自动写回源码。
+
+保持机体水平静止，在 Watch 中检查 `g_imu_live.gyro` 的均值是否接近零，`g_imu_live.accel` 的均值是否接近机体系 `[0, 0, 9.80665]` m/s²。若偏差明显，先核对安装方向、目标型号和采样时的水平状态。单一姿态只能估计零偏，不能完成加速度计的比例因子和轴间误差标定。
+
+### 4. BMI088 兼容调试字段的换算
+
+优先记录 `g_imu_bias`。若手头只有 `imu_data.gyro_offset` 和 `imu_data.accel_offset`，这两个字段是为旧版调试界面保留的缩放值，来源于 `g_imu_bias`。它们不能按原顺序直接填进零偏表。若采样开关关闭，它们通常只反映已加载的表。
+
+![BMI088 兼容调试字段到板子系零偏表的轴序和符号换算示例](docs/images/imu-bmi088-offset-map.svg)
+
+| 零偏表中的三轴 | 从兼容字段恢复 |
+| --- | --- |
+| `gyro[0..2]` | `[gyro_offset[0], -gyro_offset[1], -gyro_offset[2]] × BMI_GYRO_UNIT` |
+| `accel[0..2]` | `[-accel_offset[1], -accel_offset[2], accel_offset[0]] × BMI_ACCEL_UNIT` |
+
+图中数值仅为演示。这里的换算只适用于本工程的 BMI088 兼容字段，映射见 [INS_task.c](application/INS_task.c)。若已记录 `g_imu_bias`，无需再做这一步。运行中的[静止学习](#静止学习)单独估计剩余陀螺零偏，重启后丢失，不能直接当作板子系固定表填写。
 
 ## 飞行模式与控制
 
